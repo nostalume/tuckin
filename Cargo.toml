@@ -11,8 +11,10 @@ publish = false
 # measurements read the same object. No logic lives here.
 
 [dependencies]
-# Configuration parsing only: no writer, no display formatting.
+# Configuration parsing and lossless edits of Tuckin's own document.
 toml = { version = "1.2.1", default-features = false, features = ["std", "serde", "parse"] }
+toml_edit = { version = "0.25.21", default-features = false, features = ["parse", "display"] }
+serde_json = "1.0"
 serde = { version = "1.0.229", features = ["derive"] }
 # Home and system directories.
 dirs = "7.0.0"
@@ -28,6 +30,7 @@ handlebars = { version = "6.4.4", default-features = false }
 # image and 4.07 ms of cold start. The contact surface is locked to six types; `ssh`, `plugin`,
 # `p256tag` and direct `scrypt::Recipient` construction stay unused.
 age = { version = "0.12.1", default-features = false, features = ["armor"] }
+base64 = "0.22.1"
 # Command line; color is deliberately off, because the block shape has to stay greppable.
 clap = { version = "4.6.7", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 # Hidden terminal input for editing one sealed body.
@@ -50,7 +53,11 @@ tempfile = "3.27"
 # The Windows CLI publishes sealed targets on local NTFS.
 pulith = { version = "0.2.0", default-features = false, features = ["windows-private-preview"] }
 # Atomically create an inheritable private ACL for Windows editor workspaces.
-windows-sys = { version = "0.61.2", features = ["Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+# Nonblocking reads keep interpreter probes bounded without background readers.
+libc = "0.2.191"
 
 [profile.release]
 opt-level = "s"

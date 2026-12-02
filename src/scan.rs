@@ -44,6 +44,7 @@ pub struct Entry {
 /// the configuration wrote.
 #[derive(Debug)]
 pub struct Repo {
+    pub(crate) source: String,
     pub root: PathBuf,
     pub table: Table,
     pub entries: Vec<Entry>,
@@ -61,6 +62,7 @@ pub struct Repo {
 }
 
 struct Layout {
+    source: String,
     table: Table,
     spellings: Vec<String>,
     exclusions: Exclusions,
@@ -106,8 +108,16 @@ impl Repo {
 
     pub(crate) fn with_config(root: &Path, config: Config) -> Result<Repo, Diag> {
         let tags = crate::data::read_tags(root)?;
-        let Layout { table, spellings, exclusions, ignored, data, identity_file, recipients } =
-            Self::scan_layout(root, config, &tags)?;
+        let Layout {
+            source,
+            table,
+            spellings,
+            exclusions,
+            ignored,
+            data,
+            identity_file,
+            recipients,
+        } = Self::scan_layout(root, config, &tags)?;
         let mut entries = Vec::with_capacity(spellings.len());
         let platform = Platform::current();
         for spell in &spellings {
@@ -117,6 +127,7 @@ impl Repo {
             }
         }
         Ok(Repo {
+            source,
             root: root.to_path_buf(),
             table,
             entries,
@@ -199,6 +210,7 @@ impl Repo {
         check_case_collisions(spellings.iter().map(String::as_str))?;
         check_no_shared_target(&table, &exclusions, spellings.iter().map(String::as_str))?;
         Ok(Layout {
+            source: config.source,
             table,
             spellings,
             exclusions,

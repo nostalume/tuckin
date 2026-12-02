@@ -168,7 +168,7 @@ fn canonicalish(path: &Path) -> PathBuf {
     }
 }
 
-/// Repository identity is the canonical root plus the current worktree's HEAD.
+/// Repository identity is the canonical root plus the current worktree's commit.
 fn partition(base: &Path, root: &Path) -> Option<PathBuf> {
     let normalized = fs::canonicalize(root).ok()?;
     let mut hasher = Sha256::new();
@@ -200,13 +200,63 @@ fn git_head(root: &Path) -> Option<Vec<u8>> {
         LocalObservation::Missing => return Some(Vec::new()),
         _ => return None,
     };
-    let head = git_metadata(&directory.join("HEAD"))?;
-    let value = std::str::from_utf8(&head).ok()?.trim_end_matches(['\r', '\n']);
-    let valid = value
-        .strip_prefix("ref: refs/")
-        .is_some_and(|reference| !reference.is_empty() && !reference.contains(char::is_whitespace))
-        || matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit());
-    valid.then_some(head)
+    let mut value = git_text(&directory.join("HEAD"))?;
+    let common = common_directory(&directory)?;
+    for _ in 0..8 {
+        let Some(reference) = value.strip_prefix("ref: ") else {
+            return commit(&value);
+        };
+        if !reference.starts_with("refs/")
+            || reference.contains(['\\', '\0'])
+            || reference.chars().any(char::is_whitespace)
+            || !reference.split('/').all(|part| !matches!(part, "" | "." | ".."))
+        {
+            return None;
+        }
+        let base = if ["refs/bisect/", "refs/worktree/", "refs/rewritten/"]
+            .iter()
+            .any(|prefix| reference.starts_with(prefix))
+        {
+            &directory
+        } else {
+            &common
+        };
+        value = match LocalPath::new(base.join(reference)).ok()?.inspect_entry().ok()? {
+            LocalObservation::File { .. } => git_text(&base.join(reference))?,
+            LocalObservation::Missing => {
+                return git_text(&common.join("packed-refs"))?.lines().find_map(|line| {
+                    let (hash, name) = line.split_once(' ')?;
+                    (name == reference).then(|| commit(hash)).flatten()
+                });
+            }
+            _ => return None,
+        };
+    }
+    None
+}
+
+fn common_directory(directory: &Path) -> Option<PathBuf> {
+    let path = directory.join("commondir");
+    match LocalPath::new(&path).ok()?.inspect_entry().ok()? {
+        LocalObservation::Missing => Some(directory.to_path_buf()),
+        LocalObservation::File { .. } => {
+            let location = git_text(&path)?;
+            (!location.contains(['\r', '\n'])).then(|| directory.join(location))
+        }
+        _ => None,
+    }
+}
+
+fn commit(value: &str) -> Option<Vec<u8>> {
+    (matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| value.to_ascii_lowercase().into_bytes())
+}
+
+fn git_text(path: &Path) -> Option<String> {
+    let bytes = git_metadata(path)?;
+    let text = String::from_utf8(bytes).ok()?;
+    let text = text.trim_end_matches(['\r', '\n']);
+    (!text.is_empty() && !text.contains('\0')).then(|| text.to_owned())
 }
 
 fn git_metadata(path: &Path) -> Option<Vec<u8>> {
@@ -347,17 +397,29 @@ mod tests {
     }
 
     #[test]
-    fn a_branch_switch_changes_the_partition() {
+    fn a_new_commit_on_the_same_branch_misses_and_repeated_runs_hit() {
         let (repo, scripts) = one("first");
         let base = TempDir::new().unwrap();
         fs::create_dir(repo.path().join(".git")).unwrap();
+        fs::create_dir_all(repo.path().join(".git/refs/heads")).unwrap();
         fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let branch = repo.path().join(".git/refs/heads/main");
+        fs::write(&branch, format!("{}\n", "1".repeat(40))).unwrap();
         let before = plan_at(repo.path(), &scripts, base.path());
         before.record(&[&scripts[0]]);
-        fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/next\n").unwrap();
+        assert!(plan_at(repo.path(), &scripts, base.path()).hits(&scripts[0].spell));
+        fs::write(&branch, format!("{}\n", "2".repeat(40))).unwrap();
         let after = plan_at(repo.path(), &scripts, base.path());
         assert_ne!(before.partition, after.partition);
-        assert!(!after.hits(&scripts[0].spell), "a new branch is a new identity");
+        assert!(!after.hits(&scripts[0].spell));
+        after.record(&[&scripts[0]]);
+        assert!(plan_at(repo.path(), &scripts, base.path()).hits(&scripts[0].spell));
+
+        fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/next\n").unwrap();
+        fs::write(repo.path().join(".git/refs/heads/next"), "2".repeat(40)).unwrap();
+        assert!(plan_at(repo.path(), &scripts, base.path()).hits(&scripts[0].spell));
+        fs::write(repo.path().join(".git/HEAD"), "2".repeat(40)).unwrap();
+        assert!(plan_at(repo.path(), &scripts, base.path()).hits(&scripts[0].spell));
     }
 
     #[test]
@@ -377,6 +439,11 @@ mod tests {
         let worktree = tempfile::tempdir().unwrap();
         let head = worktree.path().join("HEAD");
         let git = repo.path().join(".git");
+        let common = tempfile::tempdir().unwrap();
+        fs::create_dir_all(common.path().join("refs/heads")).unwrap();
+        fs::write(common.path().join("refs/heads/first"), "1".repeat(40)).unwrap();
+        fs::write(common.path().join("refs/heads/second"), "2".repeat(40)).unwrap();
+        fs::write(worktree.path().join("commondir"), common.path().to_str().unwrap()).unwrap();
 
         fs::write(&git, format!("gitdir: {}\n", worktree.path().display())).unwrap();
         fs::write(&head, "ref: refs/heads/first\n").unwrap();
@@ -393,8 +460,57 @@ mod tests {
         let directory = repo.path().join("git-worktree");
         fs::create_dir(&directory).unwrap();
         fs::write(git, "gitdir: git-worktree\r\n").unwrap();
+        fs::write(directory.join("commondir"), common.path().to_str().unwrap()).unwrap();
         fs::write(directory.join("HEAD"), "ref: refs/heads/second\n").unwrap();
         assert_eq!(partition(base.path(), repo.path()), Some(second));
+    }
+
+    #[test]
+    fn packed_refs_loose_overrides_and_detached_heads_resolve_to_commits() {
+        let repo = TempDir::new().unwrap();
+        let git = repo.path().join(".git");
+        fs::create_dir_all(git.join("refs/heads")).unwrap();
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let first = "a".repeat(40);
+        fs::write(
+            git.join("packed-refs"),
+            format!("# pack-refs with: peeled\r\n{first} refs/heads/main\r\n"),
+        )
+        .unwrap();
+        assert_eq!(git_head(repo.path()), Some(first.as_bytes().to_vec()));
+        let second = "b".repeat(64);
+        fs::write(git.join("refs/heads/main"), format!("{second}\n")).unwrap();
+        assert_eq!(git_head(repo.path()), Some(second.as_bytes().to_vec()));
+        fs::write(git.join("HEAD"), format!("{}\r\n", second.to_ascii_uppercase())).unwrap();
+        assert_eq!(git_head(repo.path()), Some(second.as_bytes().to_vec()));
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(git.join("refs/heads/main"), "invalid").unwrap();
+        assert_eq!(
+            git_head(repo.path()),
+            None,
+            "an invalid loose ref must not use an older packed value"
+        );
+    }
+
+    #[test]
+    fn relative_worktree_metadata_and_symbolic_refs_are_bounded() {
+        let repo = TempDir::new().unwrap();
+        let common = repo.path().join("git-common");
+        let worktree = common.join("worktrees/current");
+        fs::create_dir_all(&worktree).unwrap();
+        fs::create_dir_all(common.join("refs/heads")).unwrap();
+        fs::write(repo.path().join(".git"), "gitdir: git-common/worktrees/current\n").unwrap();
+        fs::write(worktree.join("commondir"), "../..\n").unwrap();
+        fs::write(worktree.join("HEAD"), "ref: refs/heads/alias\n").unwrap();
+        fs::write(common.join("refs/heads/alias"), "ref: refs/heads/main\n").unwrap();
+        fs::write(common.join("refs/heads/main"), "c".repeat(40)).unwrap();
+        assert_eq!(git_head(repo.path()), Some("c".repeat(40).into_bytes()));
+        fs::write(common.join("refs/heads/main"), "ref: refs/heads/alias\n").unwrap();
+        assert_eq!(git_head(repo.path()), None);
+        fs::write(worktree.join("HEAD"), "ref: refs/../HEAD\n").unwrap();
+        assert_eq!(git_head(repo.path()), None);
+        fs::write(worktree.join("HEAD"), "ref: refs/heads/unborn\n").unwrap();
+        assert_eq!(git_head(repo.path()), None);
     }
 
     /// Found by hand: a cache inside the repository made the *second* apply fail with E-A1,

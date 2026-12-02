@@ -2,67 +2,109 @@
 
 [简体中文](architecture.zh-CN.md) · [Tutorial](../README.md) · [Behavior specification](spec.md)
 
-## What the repository controls
+## Ownership and definitions
 
-A repository assigns a source spelling to each managed file. Its mapping and the current platform together give that source one target. A machine's tags can exclude entries and supply template values. Each admitted source owns either the bytes of its entire target or the ranges found by its patch locators. A seal supplies bytes to either form and requires private publication of the entire file. Source ownership is decided before reading the selected contents, so a single-file operation and a whole-repository operation agree on where that file belongs.
+A repository connects source spellings, definitions and machine destinations. A source owns either an entire target or ranges identified by byte locators. A definition supplies the text for those owned bytes. Local definitions live in source bodies; shared definitions live in `tuckin.toml`. Sharing changes where a value is maintained, not which files a selected apply may deploy.
 
-## Objects and their relations
+These identities serve different roles:
+
+| Identity | Meaning and lifetime |
+| --- | --- |
+| Source spelling | The stable repository-relative name used by selectors and mapping. |
+| Data address | A key plus its original default or named layer. Effective-name lookup retains this address when layers override each other. Equal values never merge addresses. |
+| Source span | A byte range in one read of a source. It locates a replacement, but is not a persistent definition ID. Publication carries the digest of that read. |
+| Target position and locator | The resolved machine file and its owned range. Deployment records attach here, independently of the source definition and Git revision. |
+
+A shared value can feed several targets, each with its own format, locator and baseline. Conversely, generated text can depend on several definitions without becoming one writable value. Keeping dependency and invertibility distinct lets Tuckin render expressions without pretending it can reverse arbitrary computations.
+
+## Objects and forward flow
 
 ```mermaid
 flowchart TD
-    Config["Config and active tags"] --> Repo["Repo + mapping table"]
-    Tree["Repository entries"] --> Repo
-    Repo --> Entry["Entry: source spelling and translated target"]
+    Config["Configuration source + machine tags"] --> Repo["Repo: mapping and admitted entries"]
+    Config --> Data["Data: definitions + effective-name index"]
+    Tree["Source tree"] --> Repo
+    Repo --> Entry["Entry: source spelling + translated target"]
     Entry --> Place["Resolved target position"]
-    Parents["Observed parent directories"] --> Place
-    Entry --> Source["Parsed source form"]
-    Config --> Data["Effective template data"]
-    Data --> Rendered
-    Source --> Rendered["Rendered bytes, patch blocks, or seal"]
-    Identity["Local identity"] --> Item
-    Place --> Item["Plan item: position, verdict, bytes, protection, predecessor"]
-    Rendered --> Item
-    Target["Observed target"] --> Item
-    Item --> Report["status / diff"]
-    State["Local deployment records"] --> Item
-    Item --> Admit["Admitted selected plan"]
-    Admit --> Publish["Pulith file publication"]
+    Entry --> Source["Source form + admitted AST"]
+    Data --> Renderer["Renderer + lazy Vault"]
+    Source --> Renderer
+    Renderer --> Result["Bytes or patch bodies + privacy"]
+    Place --> Item["Item: verdict + candidate + publication condition"]
+    Result --> Item
+    Target["Opened target"] --> Item
+    Records["Authenticated range records"] --> Item
+    Item --> Preview["status / diff"]
+    Item --> Admit["Selected batch admission"]
+    Admit --> Publish["Pulith conditional publication"]
     Publish --> Receipt["Actual apply receipt"]
-    Publish --> State
+    Publish --> Records
 ```
 
-| Object and owner | Responsibility |
-| --- | --- |
-| [Configuration](../src/config.rs) and [data](../src/data.rs) | Parse declarations into map rows, ignore rules, recipient policy, and raw data. The template context overlays OS and tag layers when a command needs values. Both file and script admission use the scan's active tags. |
-| [Spelling and mapping table](../src/spell.rs) | Bind a repository path to a platform destination, retaining the distinction between a source name and a machine path. The table covers symbolic target comparisons and resolves system directories once per table. |
-| [Repository and entries](../src/scan.rs) | Own the root, table, admitted entries, and machine inputs for one run. An entry couples the spelling with the translated destination. Placement resolves destination parents and detects actual aliases, parent-file conflicts, and collisions with the repository or identity. |
-| [Content forms](../src/content.rs) and [patch locators](../src/patch.rs) | Interpret a source as literal or rendered whole-file bytes, a whole-file seal, or ordered patch blocks. Each patch block carries its locator and body. Write-back uses the same source interpretation with original source spans. |
-| [Vault and recipients](../src/seal.rs) | The vault opens existing ciphertext with local identities. Recipients select public keys for new ciphertext. Identity location is also an input to placement, so even a command with no selected seals respects the reserved key position. |
-| [File plan](../src/plan.rs) | Pair the resolved position and source result with an observation of the target. Each item carries the expected bytes, verdict, privacy requirement, and any publication condition derived from the observed bytes. |
-| [Reports](../src/out.rs) and [publication](../src/commit.rs) | The report projects plan data. Publication submits the planned bytes and admission conditions to Pulith, then counts actual outcomes. |
+[Configuration](../src/config.rs) retains the declaration text along with parsed policy. [Data](../src/data.rs) owns all original scalar/sealed definitions and an effective-name index. Choosing a platform or tag definition selects the whole value and its privacy; it does not flatten away origin or construct a second writable copy.
 
-## Trace a patch from preview to write
+[Repo](../src/scan.rs) owns the root, mapping table, admitted entries and machine inputs for a command. [Spelling and mapping](../src/spell.rs) keep repository names distinct from machine paths. Placement resolves existing destination parents and rejects aliases, parent-file conflicts and reserved positions across admitted entries. Content selection narrows evaluation, while placement still uses the complete admitted layout.
 
-Suppose `home/@config/zed/settings.json` declares a line patch. The table first maps its source spelling using the chosen platform row. The scan checks the complete ownership layout. Then the planner resolves the target position and reads that entry's source and existing target. All blocks locate their ranges on the same input. Each replacement preserves the surrounding bytes and its locators. Re-evaluation on the candidate output establishes that applying those same bodies again would produce no byte changes.
+[Content](../src/content.rs) admits a closed Handlebars AST and classifies whole text, local seals and byte patches. Its [renderer](../src/content/render.rs) evaluates those admitted nodes directly. A `Product` carries bytes and privacy together. Concatenation, `quote` and `join` retain participating private input; `env` and `which` require public query arguments. Script admission also requires public dependencies before opening them. The output is never recursively rendered.
 
-`diff` projects the candidate and its verdict. A standalone `apply` makes a fresh plan and admits the selected batch before it reaches publication. The planner compares each managed range with its local record. A line locator owns its suffix, a between locator owns its interval, and a whole source owns the file. The plan supplies the full observed digest for any replacement and requires a free destination for creation. Pulith checks that condition at publication. Actual file outcomes are retained for the receipt, including when the script phase fails.
+A `Binding` describes one effective key, optional fixed text, and raw or quoted encoding. Resolving that key reaches the original data address. Its render/capture pair is deliberately partial: canonical quoted text round-trips, alternate spellings do not. `Capture::Local`, `Shared` and `Generated` give write-back the source's actual capability instead of a separate writable flag. The parser and byte locators remain shared between forward planning and reverse collection.
 
-Planning validates placement for the admitted repository and evaluates content for the selected entries. This keeps per-file previews meaningful without reading the contents of all other files. The comparison view may do bounded line work beyond the file plan. Neither that projection nor the script cache supplies permission for a file write.
+[Vault and recipients](../src/seal.rs) separate opening existing ciphertext from choosing public keys for new ciphertext. Cloned vaults share one lazy identity result within a command. The renderer caches each opened shared definition by address. Unreferenced seals do not open; caches die with the command. Local seals retain their own source positions and use the same cryptographic mechanism.
 
-## Effects and recovery
+[The planner](../src/plan.rs) combines source results, resolved positions and opened targets. An `Item` carries candidate bytes, verdict, privacy and a publication condition. A line locator owns its suffix; a between locator owns its interval. All patch edits locate on the same target snapshot and must preserve their locators and converge on the candidate. The full observed file digest guards replacement, even when only one range is owned or overwrite was explicit.
 
-[Deployment records](../src/state.rs) keep keyed fingerprints for each resolved destination and locator independently of the Git revision and script cache. A repository-scoped edit session coordinates `apply` and ordinary `absorb`. Each replacement invalidates its previous record before publishing and confirms the new record from the publication outcome. A missing record leaves existing differing bytes protected. The session ends before scripts run.
+[Reports](../src/out.rs) project this plan, while [publication](../src/commit.rs) records actual outcomes. A comparison view and script cache provide no write permission. Private candidates bypass detailed previews and use private publication; actual private writes redact the summary's byte count. Debug projections omit private bytes, content fingerprints and lengths.
 
-Tuckin decides **which** file positions to manage, **what** bytes to write, and **under what condition**. Pulith owns local type observations, opened files, staging and replacement, digest admission, and private access on the staged file. A sealed write asks for a private staging operation before plaintext is written. Tuckin reports unavailable platform support during planning when it can identify it, and requests protection repair if a target already agrees by byte.
+## Reverse flow and one writer
 
-A complete selected file plan precedes target publication. Each file has its own publication boundary. An error leaves the completed prefix in place. Retrying starts from new observations. This is a file-scoped guarantee on the operations Pulith admits. Directory resolution and a preview do not grant an immutable snapshot of the whole machine.
+```mermaid
+flowchart LR
+    Source["SourceLayout + source snapshot"] --> Capability["Local / shared binding / generated"]
+    Target["Target range + authenticated baseline"] --> Capture["Admitted capture"]
+    Capability --> Capture
+    Capture --> Candidates["Candidates grouped by original address"]
+    Candidates --> Prepare["One prepared write per actual source"]
+    Prepare --> Publish["Conditional source publication"]
+    Publish --> Confirm["Confirm associated target observations"]
+```
 
-Source writes follow the same division of responsibility. `add` supplies a missing-source condition. `absorb` collects only representable source bytes and carries the digest of the source it used. Writing back a sealed body keeps the original sealed representation when its plaintext is unchanged. Creating an identity is create-only and private. Binding the first recipient is a subsequent conditional configuration write, so retries can reuse an identity created before a configuration write failed.
+[Write-back](../src/writeback.rs) owns candidate admission and publication order. Ordinary absorb compares a binding's current output, target range and authenticated baseline. An unchanged old consumer cannot overwrite a newer definition. A locally changed consumer can propose a value when the current definition still matches its baseline. Unknown or diverged histories need explicit input selection. Generated consumers can be kept when unchanged or already equal, but receive no inferred inverse.
 
-For interactive editing, a private session directory owns the plaintext draft and in-directory editor copies. The Windows adapter creates an inheritable owner-only DACL on local NTFS and verifies it on the directory handle held during the edit. Pulith publishes the initial private draft. Tuckin reads the returned draft and cleans up the session before making a conditional ciphertext write.
+[SharedUpdates](../src/writeback/shared.rs) groups values by original address. Equal candidates coalesce; conflicting candidates stop preparation. It computes actual changed values before building an editing tree. Existing values use source spans; insertion alone materializes a mutable document from that same tree. One conditional `tuckin.toml` write retains unrelated comments without parsing the output again. The TOML editor interprets Tuckin's own configuration only; it does not parse application configuration formats. Local body changes are grouped by their source files. Consumer references and format syntax remain declarations.
 
-## Script lifetime
+All selected candidates must be representable before source publication begins. Associated target records are confirmed after the relevant source writes succeed. Selected unchanged observations can also be confirmed, while unselected consumers keep their earlier records. Updating shared data does not deploy those consumers or erase their ability to prove that an old target was unchanged. Repeating absorb therefore cannot roll back a newly collected value from an untouched copy.
 
-The [script phase](../src/scripts.rs) derives its own ordered script list from repository admission and public template data. Its interpreter is chosen by extension. [Gate records](../src/gate.rs) can remove already successful tasks from the runnable list before executable lookup. The remaining runtimes and temporary script products are prepared before file writes. Programs then run in the repository root after those writes. Their effects follow the calling account's authority. A script failure retains file writes and effects from programs already run. Gate records are updated after the phase succeeds.
+Explicit seal operations [resolve one selection](../src/writeback/secrets.rs) before taking input. A patch name can forward through a binding to an independently named data key. Source input is the raw definition value; target input passes through capture. Ordinary `edit` opens declarations so malformed configuration remains repairable. Interactive local-seal editing instead expands a source into a private session and conditionally publishes ciphertext after cleanup.
 
-The [behavior specification](spec.md) defines supported syntax, command results, and diagnostics.
+## Ciphertext maintenance and recovery
+
+[Maintenance](../src/writeback/maintenance.rs) discovers ciphertext ownership separately from the machine's deployment view. It reads every data layer, declared source roots regardless of deployment exclusions, and self-describing whole-seal archives elsewhere. Metadata and directory links keep their existing boundaries. File selection follows dependencies without running helpers; global rotation does not read targets. There is no persistent secondary inventory or registry of aliases.
+
+`edit --rekey` opens and prepares the selected inventory before publishing any source. A two-stage recipient transition preserves old-key readability during its first stage and new-key readability during its second. `absorb --rekey` has a different input authority: selected deployed plaintext. It can recover reversible bindings without an old identity, but cannot invent missing plaintext or establish which conflicting consumer is newer. The [specification](spec.md#rotation) defines the exact coverage and failure rules.
+
+A file is the publication boundary. Preparation failures write no sources or targets; later publication failures retain a completed prefix. A fresh invocation starts from new observations. Content digest admission does not freeze the namespace or make multiple file writes atomic. Directory resolution, identity backup and external programs keep their own lifetimes; Tuckin does not absorb every environmental invariant into its model.
+
+## State, resources, and Pulith
+
+[Deployment records](../src/state.rs) contain keyed range fingerprints, not old plaintext. One repository-scoped edit session coordinates apply and absorb. A file's authenticated record is loaded once during comparison. Target publication invalidates its previous record before replacement, then confirms from the actual outcome. A missing or invalid record grants no overwrite authority. A source write carries the digest of its input snapshot; creating an identity is private and create-only. Initial recipient binding is a separate conditional configuration write, so a key created before a later failure remains reusable.
+
+Tuckin chooses managed positions, definitions, candidate bytes, policies and receipts. Pulith owns local object observations, opened-file capabilities, temporary staging, conditional file publication, record storage and private-access mechanisms. Source-side grouping and baseline decisions remain Tuckin's responsibility. A new shared field does not require a second filesystem abstraction.
+
+Interactive editing has one private session lifetime. On Windows, Tuckin's adapter owns cleanup immediately after creating the directory, establishes an inheritable owner-only DACL on local NTFS and verifies it through the held directory handle. Pulith publishes the initial private draft. Tuckin reads the returned draft, explicitly cleans the session on success or ordinary failure, then conditionally writes ciphertext. Cleanup failures retain the original failure and identify the residue for removal. A trusted editor must keep temporary copies in that session.
+
+## Scripts and cost boundaries
+
+The [script phase](../src/scripts.rs) has its own ordered list derived from repository admission and public templates. Extension determines dispatch. [Gate records](../src/gate.rs) partition by repository position and resolved commit, including worktree and packed references; unresolved Git metadata gives no hits. They can remove cache hits before runtime lookup. Remaining runtimes and temporary products are prepared before target publication. Internal probes own their child process and pipes within a deadline and output budget, independently of user script lifetimes. Execution follows the file phase with the caller's authority. A failure preserves earlier effects, and gate successes are stored only after the whole phase succeeds. The deployment edit session ends before scripts run.
+
+The work follows selected content and output size. Shared definitions open at most once per command, identity parsing is shared, and candidate merging produces at most one write per actual source. Unchanged ciphertext is retained outside explicit rotation. Global inventory work can grow with the working tree; normal per-file evaluation does not open unrelated source contents. Previews are bounded independently of file size. No decrypted cache or plaintext baseline survives the command.
+
+For a change to this flow, use the native gates:
+
+```text
+cargo +1.88.0 fmt --all -- --check
+cargo +1.88.0 clippy --locked --all-targets -- -D warnings
+cargo +1.88.0 test --locked
+cargo +1.88.0 test --release --locked --test perf -- --ignored --nocapture
+```
+
+Engine tests cover parsing and patch behavior; CLI tests observe actual files, ciphertext retention, shared conflicts, repeated collection and recovery. Performance tests bound representative file workloads. Finite or symbolic design models establish only their modeled laws; they do not prove cryptographic or operating-system behavior. The [specification](spec.md) owns syntax, selection, diagnostics and observable effects.

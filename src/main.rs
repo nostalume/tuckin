@@ -27,11 +27,11 @@ struct Cli {
 
 #[derive(Args)]
 struct SealArgs {
-    /// Fill or update a seal. Use --seal=NAME for a named patch
+    /// Fill a value; NAME selects a patch or a shared data key
     #[arg(long, value_name = "NAME", require_equals = true, requires = "paths")]
     seal: Option<Option<String>>,
-    /// Encrypt again for the configured recipients
-    #[arg(long, requires = "paths")]
+    /// Encrypt selected values again for the configured recipients
+    #[arg(long)]
     rekey: bool,
 }
 
@@ -105,14 +105,18 @@ enum CliCmd {
             "Sealed sources use a private temporary directory. On Windows it needs local NTFS.\n",
             "Set EDITOR to a program that waits until you close the file.\n",
             "\n",
-            "Seal options require configured recipients and write one exact source file.\n",
-            "--seal takes nonempty hidden input or raw bytes from redirected stdin. It\n",
-            "selects a whole-file seal or a patch body. Updating a filled seal needs its\n",
-            "old identity. --rekey alone opens all filled seals and re-encrypts them for\n",
-            "the configured recipients. Combine both options to write one body from new\n",
-            "input using only the configured recipients. The seal options skip the editor.",
+            "--seal requires one exact file and configured recipients. NAME selects a patch\n",
+            "in a source or a data key in tuckin.toml. Simple references route to the actual\n",
+            "definition. Input is the value before quote or fixed prefixes: nonempty hidden\n",
+            "terminal input or raw stdin. Updating a filled seal needs its old identity.\n",
+            "\n",
+            "--rekey alone preserves plaintext and encrypts it for the configured recipients.\n",
+            "Omit PATH to include all seals: data layers, ignored sources and native archives.\n",
+            "Paths select sources and shared dependencies. Keep both identities during rotation.\n",
+            "Combine --seal and --rekey to replace one value without opening old ciphertext.\n",
+            "Seal options skip the editor.",
         ),
-        after_long_help = "Examples\n  tuckin edit\n  tuckin edit home/.ssh/id_ed25519 --seal"
+        after_long_help = "Examples\n  tuckin edit\n  tuckin edit tuckin.toml --seal=webdav_password\n  tuckin edit --rekey"
     )]
     Edit {
         /// Repository-relative file path [default: tuckin.toml]
@@ -197,11 +201,15 @@ enum CliCmd {
             "and representable patch bodies. It skips missing targets and unfilled seals.\n",
             "Use diff --patch PATH to compare the two versions before collecting.\n",
             "\n",
-            "Seal options require one exact source file and configured recipients. --seal\n",
-            "takes the value from the selected target file or patch range. --rekey rebuilds\n",
-            "all filled seals in the file from the target using the current recipients.\n",
-            "Combine both options to rebuild just the selected body. Rekeying from the\n",
-            "target can recover it without access to the old identity.",
+            "Ordinary absorb preserves shared references and uses deployment records to\n",
+            "collect local changes. Diverging consumers or missing baselines require an\n",
+            "explicit input choice. --seal=NAME selects one target binding and writes its\n",
+            "actual definition; quote and fixed prefixes are removed before encryption.\n",
+            "\n",
+            "--rekey collects selected active targets using current recipients, without\n",
+            "opening old ciphertext. Inputs for one shared definition must agree. This\n",
+            "can change values. Omit PATH for all active entries; missing required recovery\n",
+            "input stops preparation. Use edit --rekey to preserve repository plaintext.",
         ),
         after_long_help = "Examples\n  tuckin absorb home/.gitconfig\n  tuckin absorb home/.config/scoop/config.json --seal=virustotal"
     )]

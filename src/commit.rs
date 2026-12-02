@@ -7,13 +7,30 @@ use crate::files::OtherKind;
 use crate::plan::{Action, Item, Verdict, private_target_unavailable};
 use crate::state;
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq)]
 pub struct Written {
     pub created: usize,
     pub overwritten: usize,
     pub unchanged: usize,
     pub bytes: u64,
+    pub(crate) private: bool,
     pub(crate) paths: Vec<(Verdict, String)>,
+}
+
+impl std::fmt::Debug for Written {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut output = f.debug_struct("Written");
+        output
+            .field("created", &self.created)
+            .field("overwritten", &self.overwritten)
+            .field("unchanged", &self.unchanged);
+        if self.private {
+            output.field("bytes", &"redacted");
+        } else {
+            output.field("bytes", &self.bytes);
+        }
+        output.field("paths", &self.paths).finish()
+    }
 }
 
 impl Written {
@@ -31,6 +48,7 @@ impl Written {
                 // Once publication is attempted, the old record cannot authorize another overwrite.
                 state.forget(&item.position)?;
                 let publication = commit_one(item, admission)?;
+                self.private |= item.sealed;
                 self.bytes += publication.bytes;
                 match publication.outcome {
                     CommitOutcome::Created => self.created += 1,

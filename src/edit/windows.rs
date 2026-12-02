@@ -186,7 +186,7 @@ pub(super) fn editor_path(path: &Path) -> Cow<'_, Path> {
 }
 
 pub(super) struct Session {
-    path: PathBuf,
+    path: Option<PathBuf>,
     // Keep the session name in place while an editor can still write to it.
     directory: Option<File>,
 }
@@ -205,21 +205,32 @@ impl Session {
         if unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        let directory = OpenOptions::new()
-            .access_mode(FILE_LIST_DIRECTORY | READ_CONTROL)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&path)?;
-        let metadata = directory.metadata()?;
-        if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::other("the private directory changed during creation"));
+        let mut session = Self { path: Some(path), directory: None };
+        let prepared = (|| {
+            let directory = OpenOptions::new()
+                .access_mode(FILE_LIST_DIRECTORY | READ_CONTROL)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(session.path())?;
+            let metadata = directory.metadata()?;
+            if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            {
+                return Err(io::Error::other("the private directory changed during creation"));
+            }
+            verify_directory(&directory, &descriptor)?;
+            Ok(directory)
+        })();
+        match prepared {
+            Ok(directory) => {
+                session.directory = Some(directory);
+                Ok(session)
+            }
+            Err(error) => Err(session.abort(error)),
         }
-        verify_directory(&directory, &descriptor)?;
-        Ok(Self { path, directory: Some(directory) })
     }
 
     pub(super) fn path(&self) -> &Path {
-        &self.path
+        self.path.as_deref().expect("the session owns its directory")
     }
 
     pub(super) fn close(mut self) -> io::Result<()> {
@@ -227,14 +238,92 @@ impl Session {
     }
 
     fn remove(&mut self) -> io::Result<()> {
-        let Some(directory) = self.directory.take() else { return Ok(()) };
-        drop(directory);
-        fs::remove_dir_all(&self.path)
+        drop(self.directory.take());
+        let Some(path) = &self.path else { return Ok(()) };
+        let result = match fs::remove_dir_all(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
+        if result.is_ok() {
+            self.path = None;
+        }
+        result
+    }
+
+    fn abort(mut self, cause: io::Error) -> io::Error {
+        match self.remove() {
+            Ok(()) => cause,
+            Err(error) => io::Error::new(
+                cause.kind(),
+                format!(
+                    "{cause}; cannot remove private editor session {}: {error}; remove it after closing programs using it",
+                    self.path().display()
+                ),
+            ),
+        }
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.remove();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    #[test]
+    fn initialization_failure_removes_a_directory_before_its_handle_is_opened() {
+        let base = TempDir::new().unwrap();
+        let path = base.path().join("session");
+        fs::create_dir(&path).unwrap();
+        let session = Session { path: Some(path.clone()), directory: None };
+        let error = session.abort(io::Error::new(io::ErrorKind::PermissionDenied, "setup failed"));
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "setup failed");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn cleanup_can_retry_after_a_file_is_released() {
+        let base = TempDir::new().unwrap();
+        let path = base.path().join("session");
+        let mut session = Session::create(path.clone()).unwrap();
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(path.join("draft"))
+            .unwrap();
+        file.write_all(b"private draft").unwrap();
+        assert!(session.remove().is_err());
+        assert!(path.exists());
+        drop(file);
+        session.remove().unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn failed_cleanup_keeps_the_cause_and_names_the_residue() {
+        let base = TempDir::new().unwrap();
+        let path = base.path().join("session");
+        let session = Session::create(path.clone()).unwrap();
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(path.join("draft"))
+            .unwrap();
+        let error = session.abort(io::Error::other("setup failed")).to_string();
+        assert!(error.contains("setup failed"));
+        assert!(error.contains(&path.display().to_string()));
+        assert!(error.contains("remove it after closing"));
+        assert!(path.exists());
+        drop(file);
+        fs::remove_dir_all(path).unwrap();
     }
 }

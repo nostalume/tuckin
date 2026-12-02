@@ -14,10 +14,7 @@ use std::ops::Range;
 use std::path::MAIN_SEPARATOR_STR;
 
 use handlebars::template::{HelperTemplate, Parameter, TemplateElement};
-use handlebars::{
-    Context, Handlebars, Helper, HelperDef, HelperResult, Output, Path, PathSeg, RenderContext,
-    RenderError, RenderErrorReason, Renderable, Template,
-};
+use handlebars::{Path, PathSeg, Template};
 
 use crate::diag::{Code, Diag, Error};
 use crate::lexical;
@@ -65,27 +62,40 @@ pub enum Container {
 
 /// A source file after the content pipeline. The bytes of a whole file are final; a patch file
 /// contributes declarations and is resolved against the target's current bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Rendered {
     Whole(Vec<u8>),
+    Private(Box<Rendered>),
     Sealed(SealSite),
     Patch(Vec<Block>),
+}
+
+impl std::fmt::Debug for Rendered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Private(_) => f.write_str("Private"),
+            Self::Whole(bytes) => f.debug_tuple("Whole").field(bytes).finish(),
+            Self::Sealed(site) => f.debug_tuple("Sealed").field(site).finish(),
+            Self::Patch(blocks) => f.debug_tuple("Patch").field(blocks).finish(),
+        }
+    }
 }
 
 impl Rendered {
     pub fn form(&self) -> Form {
         match self {
             Rendered::Whole(_) | Rendered::Sealed(_) => Form::Whole,
+            Rendered::Private(inner) => inner.form(),
             Rendered::Patch(_) => Form::Patch,
         }
     }
 
-    /// Whether the source holds a `seal` node at all. The predicate is syntactic (§5.4): a value
-    /// that merely looks like a secret is not protected, and a seal that failed to render never
-    /// reaches here.
+    /// Whether publication needs private protection, from a local seal or shared input.
+    /// Values are never classified by how their bytes look.
     pub fn sealed(&self) -> bool {
         match self {
             Rendered::Whole(_) => false,
+            Rendered::Private(_) => true,
             Rendered::Sealed(_) => true,
             Rendered::Patch(blocks) => blocks.iter().any(|block| block.seal.is_some()),
         }
@@ -108,70 +118,10 @@ pub enum Outline {
     Patch(Vec<SealSite>),
 }
 
-/// The engine and its data, constructed once per run.
-///
-/// The registry is not rebuilt per entry: the helpers are stateless and the data is one map, so
-/// one context serves the whole plan. `set_strict_mode` makes a reference to a missing key an
-/// error instead of an empty byte, which is what §4.3 requires of every reference.
-pub struct Renderer {
-    registry: Handlebars<'static>,
-    context: Context,
-}
-
-impl Renderer {
-    pub fn new<D: serde::Serialize>(data: D) -> Result<Self, Error> {
-        let mut registry = Handlebars::new();
-        registry.register_escape_fn(handlebars::no_escape);
-        registry.set_strict_mode(true);
-        registry.register_helper("env", Box::new(Env));
-        registry.register_helper("which", Box::new(Which));
-        registry.register_helper("join", Box::new(Join));
-        let context =
-            Context::wraps(data).map_err(|e| Error::bare(format!("template data: {e}")))?;
-        Ok(Self { registry, context })
-    }
-
-    /// Content for one source file. Reads no target; every failure happens before any write.
-    pub fn render(&self, spell: &str, source: &[u8]) -> Result<Rendered, Error> {
-        let Some(template) = parse_source(spell, source)? else {
-            return Ok(Rendered::Whole(source.to_vec()));
-        };
-        match source_form(spell, source, &template)? {
-            SourceForm::Text => Ok(Rendered::Whole(self.render_template(spell, &template)?)),
-            SourceForm::Sealed(site) => Ok(Rendered::Sealed(site)),
-            SourceForm::Patch(specs) => Ok(Rendered::Patch(self.render_blocks(spell, specs)?)),
-        }
-    }
-
-    fn render_template(&self, spell: &str, template: &Template) -> Result<Vec<u8>, Error> {
-        let mut render_context = RenderContext::new(None);
-        template
-            .renders(&self.registry, &self.context, &mut render_context)
-            .map(String::into_bytes)
-            .map_err(|e| render_error(spell, &e))
-    }
-
-    fn render_blocks(&self, spell: &str, specs: Vec<BlockSpec<'_>>) -> Result<Vec<Block>, Error> {
-        specs
-            .into_iter()
-            .enumerate()
-            .map(|(offset, spec)| {
-                let index = offset + 1;
-                let (body, seal) = match spec.body {
-                    BodySpec::Seal(site) => (site.body, Some(site.seal)),
-                    BodySpec::Text(template) => {
-                        let body = self.render_template(spell, template)?;
-                        if body.is_empty() && !template.elements.is_empty() {
-                            return Err(empty_rendered_body(spell, index));
-                        }
-                        (body, None)
-                    }
-                };
-                Ok(Block { index, selector: spec.selector, body, seal })
-            })
-            .collect()
-    }
-}
+mod render;
+pub use render::Renderer;
+use render::binding;
+pub(crate) use render::{Binding, dependencies};
 
 struct BlockSpec<'a> {
     name: Option<String>,
@@ -413,7 +363,7 @@ fn check_call(spell: &str, expression: &HelperTemplate, at: (usize, usize)) -> R
                     at,
                     "a bare data key",
                     "the data plane is flat: no prefix, no nesting, no index",
-                    "use a key defined in `[data]`, or call `env` / `which` / `join`",
+                    "use a key defined in `[data]`, or call `env` / `which` / `join` / `quote`",
                 ));
             }
             Ok(())
@@ -435,15 +385,15 @@ fn check_function(
     at: (usize, usize),
 ) -> Result<(), Error> {
     let arity = match name {
-        "env" | "which" => 1,
+        "env" | "which" | "quote" => 1,
         "join" => 2,
         other => {
             return Err(forbidden(
                 spell,
                 at,
                 format!("name `{other}`"),
-                "only `env`, `which` and `join` are callable, and `patch` is a block",
-                "use one of the three functions, a data key, or remove the tag",
+                "only `env`, `which`, `join` and `quote` are callable, and `patch` is a block",
+                "use one of these functions, a data key, or remove the tag",
             ));
         }
     };
@@ -618,18 +568,35 @@ pub fn outline(spell: &str, source: &[u8]) -> Result<Outline, Error> {
     })
 }
 
+/// The source determines a body's reverse capability before target bytes are observed.
+#[derive(Debug, Clone)]
+pub(crate) enum Capture {
+    Local,
+    Shared(Binding),
+    Generated,
+}
+
+impl Capture {
+    pub(crate) fn binding(&self) -> Option<&Binding> {
+        match self {
+            Self::Shared(binding) => Some(binding),
+            _ => None,
+        }
+    }
+}
+
 /// A patch declaration and the source span used when writing its body back.
 pub(crate) struct SourceBlock {
     pub(crate) name: Option<String>,
     pub(crate) block: Block,
     pub(crate) span: Range<usize>,
-    pub(crate) writable: bool,
+    pub(crate) capture: Capture,
 }
 
 /// A validated source and the spans a write-back operation can replace.
 pub(crate) enum SourceLayout {
     Plain,
-    Template,
+    Template(Option<Binding>),
     Sealed(SealSite, Range<usize>),
     Patch(Vec<SourceBlock>),
 }
@@ -639,7 +606,9 @@ pub(crate) fn source_layout(spell: &str, source: &[u8]) -> Result<SourceLayout, 
         return Ok(SourceLayout::Plain);
     };
     match source_form(spell, source, &template)? {
-        SourceForm::Text if has_expressions(&template) => Ok(SourceLayout::Template),
+        SourceForm::Text if has_expressions(&template) => {
+            Ok(SourceLayout::Template(binding(&template)))
+        }
         SourceForm::Text => Ok(SourceLayout::Plain),
         SourceForm::Sealed(site) => {
             let tags = lexical::tags(source, lexical::Escapes::Grammar);
@@ -669,6 +638,10 @@ fn source_blocks(
         .zip(spans)
         .enumerate()
         .map(|(index, (spec, span))| {
+            let bound = match &spec.body {
+                BodySpec::Text(body) => binding(body),
+                BodySpec::Seal(_) => None,
+            };
             let (body, seal, span, writable) = match spec.body {
                 BodySpec::Text(body) => {
                     let mut literal = Vec::new();
@@ -698,7 +671,11 @@ fn source_blocks(
                 name: spec.name,
                 block: Block { index: index + 1, selector: spec.selector, body, seal },
                 span,
-                writable,
+                capture: if writable {
+                    Capture::Local
+                } else {
+                    bound.map_or(Capture::Generated, Capture::Shared)
+                },
             })
         })
         .collect()
@@ -707,10 +684,25 @@ fn source_blocks(
 pub(crate) fn collection_error(spell: &str, missing: &str) -> Error {
     Diag::new(Code::Ab1, spell)
         .missing(missing)
-        .current("the patch body cannot be collected from the target")
-        .why("the source must keep the same position and hold literal bytes after collection")
-        .fix("use a literal patch body or one seal")
+        .current("the selected contents cannot be collected into this definition")
+        .why("collection must preserve references and reproduce the selected text")
+        .fix("use canonical text for one binding, a literal body, or a local seal")
         .into()
+}
+
+pub(crate) fn starts_seal(source: &[u8]) -> bool {
+    source
+        .strip_prefix(b"{{")
+        .and_then(block_name)
+        .is_some_and(|(opening, name, _)| opening && name == b"seal")
+}
+
+pub(crate) fn has_seal(source: &[u8]) -> bool {
+    starts_seal(source)
+        || lexical::tags(source, lexical::Escapes::Grammar).iter().any(|tag| {
+            block_name(tag.inner(source))
+                .is_some_and(|(opening, name, _)| opening && name == b"seal")
+        })
 }
 
 fn body_spans(source: &[u8], tags: &[lexical::Tag], name: &str) -> Vec<Range<usize>> {
@@ -979,117 +971,6 @@ fn position(template: &Template, index: usize) -> (usize, usize) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The three functions.
-// ---------------------------------------------------------------------------------------------
-
-struct Env;
-
-impl HelperDef for Env {
-    fn call<'reg: 'rc, 'rc>(
-        &self,
-        helper: &Helper<'rc>,
-        _: &'reg Handlebars<'reg>,
-        _: &'rc Context,
-        _: &mut RenderContext<'reg, 'rc>,
-        out: &mut dyn Output,
-    ) -> HelperResult {
-        let name = argument(helper, 0, "env")?;
-        match std::env::var(&name) {
-            Ok(value) => {
-                out.write(&value)?;
-                Ok(())
-            }
-            Err(std::env::VarError::NotPresent) => {
-                Err(failure(format!("environment variable `{name}` is not defined")))
-            }
-            Err(std::env::VarError::NotUnicode(_)) => {
-                Err(failure(format!("environment variable `{name}` is not valid UTF-8")))
-            }
-        }
-    }
-}
-
-struct Which;
-
-impl HelperDef for Which {
-    fn call<'reg: 'rc, 'rc>(
-        &self,
-        helper: &Helper<'rc>,
-        _: &'reg Handlebars<'reg>,
-        _: &'rc Context,
-        _: &mut RenderContext<'reg, 'rc>,
-        out: &mut dyn Output,
-    ) -> HelperResult {
-        let name = argument(helper, 0, "which")?;
-        let found = which::which(&name)
-            .map_err(|e| failure(format!("no executable `{name}` on PATH: {e}")))?;
-        let text = found
-            .to_str()
-            .ok_or_else(|| failure(format!("executable `{name}` has a path that is not UTF-8")))?;
-        out.write(text)?;
-        Ok(())
-    }
-}
-
-struct Join;
-
-impl HelperDef for Join {
-    fn call<'reg: 'rc, 'rc>(
-        &self,
-        helper: &Helper<'rc>,
-        _: &'reg Handlebars<'reg>,
-        _: &'rc Context,
-        _: &mut RenderContext<'reg, 'rc>,
-        out: &mut dyn Output,
-    ) -> HelperResult {
-        if helper.params().len() < 2 {
-            return Err(failure("`join` needs at least two path segments".to_string()));
-        }
-        let mut segments = Vec::with_capacity(helper.params().len());
-        for index in 0..helper.params().len() {
-            segments.push(argument(helper, index, "join")?);
-        }
-        out.write(&segments.join(MAIN_SEPARATOR_STR))?;
-        Ok(())
-    }
-}
-
-/// The textual form of one argument. A string keeps its bytes; an integer, a float or a boolean
-/// is written as its literal text; a missing data key is a failure, never an empty string.
-fn argument(helper: &Helper<'_>, index: usize, name: &str) -> Result<String, RenderError> {
-    let param = helper
-        .param(index)
-        .ok_or_else(|| failure(format!("`{name}` is missing argument {}", index + 1)))?;
-    if param.is_value_missing() {
-        return Err(failure(format!(
-            "`{name}` argument {} refers to a key that is not in the data plane",
-            index + 1
-        )));
-    }
-    let value = param.value();
-    if let Some(text) = value.as_str() {
-        return Ok(text.to_owned());
-    }
-    if let Some(number) = value.as_i64() {
-        return Ok(number.to_string());
-    }
-    if let Some(number) = value.as_u64() {
-        return Ok(number.to_string());
-    }
-    if let Some(number) = value.as_f64() {
-        return Ok(number.to_string());
-    }
-    if let Some(flag) = value.as_bool() {
-        return Ok(flag.to_string());
-    }
-    Err(failure(format!("`{name}` argument {} is not a scalar", index + 1)))
-}
-
-fn failure(text: String) -> RenderError {
-    RenderErrorReason::Other(text).into()
-}
-
-// ---------------------------------------------------------------------------------------------
 // Diagnostics.
 // ---------------------------------------------------------------------------------------------
 
@@ -1104,17 +985,12 @@ fn compile_error(spell: &str, error: &handlebars::TemplateError) -> Error {
         .into()
 }
 
-fn render_error(spell: &str, error: &RenderError) -> Error {
-    let at = match (error.line_no, error.column_no) {
-        (Some(line), Some(column)) => (line, column),
-        _ => (1, 1),
-    };
-    let reason = error.reason().to_string();
-    Diag::new(Code::R1, spell)
-        .missing("a value the template refers to")
-        .current(format!("line {}, column {}: {reason}", at.0, at.1))
-        .why("a missing value has no bytes to write, and rendering happens before any write")
-        .fix("define it in `[data]`, export the variable, or put the executable on PATH")
+fn empty_rendered_body(spell: &str, index: usize) -> Error {
+    Diag::new(Code::Pa1, spell)
+        .missing(format!("bytes in the body of patch block {index}"))
+        .current("the source body is not empty, but it renders to zero bytes")
+        .why("a body that renders empty would silently delete; that is the worst failure direction")
+        .fix("to delete, put the two tags back to back; to write a newline, use a data key or a body line")
         .into()
 }
 
@@ -1130,15 +1006,6 @@ pub(crate) fn forbidden(
         .current(format!("line {}, column {}: a tag this form does not define", at.0, at.1))
         .why(why)
         .fix(fix)
-        .into()
-}
-
-fn empty_rendered_body(spell: &str, index: usize) -> Error {
-    Diag::new(Code::Pa1, spell)
-        .missing(format!("bytes in the body of patch block {index}"))
-        .current("the source body is not empty, but it renders to zero bytes")
-        .why("a body that renders empty would silently delete; that is the worst failure direction")
-        .fix("to delete, put the two tags back to back; to write a newline, use a data key or a body line")
         .into()
 }
 
@@ -1229,23 +1096,36 @@ fn line_column(bytes: &[u8], offset: usize) -> (usize, usize) {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::path::MAIN_SEPARATOR_STR;
 
     use super::*;
 
     fn plain() -> Renderer {
-        Renderer::new(HashMap::<&str, &str>::new()).expect("an empty data plane serialises")
+        Renderer::new(
+            crate::data::Data::load(None, &[]).unwrap(),
+            crate::seal::Vault::from_environment(),
+        )
     }
 
     fn with_data(pairs: &[(&'static str, &'static str)]) -> Renderer {
-        Renderer::new(pairs.iter().copied().collect::<HashMap<_, _>>()).expect("a data plane")
+        {
+            let table = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), toml::Value::String(v.to_string())))
+                .collect();
+            Renderer::new(
+                crate::data::Data::load(Some(&table), &[]).unwrap(),
+                crate::seal::Vault::from_environment(),
+            )
+        }
     }
 
     fn whole(renderer: &Renderer, source: &str) -> Vec<u8> {
         match renderer.render("home/x", source.as_bytes()) {
             Ok(Rendered::Whole(bytes)) => bytes,
-            Ok(Rendered::Sealed(_)) | Ok(Rendered::Patch(_)) => panic!("expected the whole form"),
+            Ok(Rendered::Private(_)) | Ok(Rendered::Sealed(_)) | Ok(Rendered::Patch(_)) => {
+                panic!("expected the whole form")
+            }
             Err(err) => panic!("{err:?}"),
         }
     }
@@ -1253,7 +1133,9 @@ mod tests {
     fn blocks(renderer: &Renderer, source: &str) -> Vec<Block> {
         match renderer.render("home/x", source.as_bytes()) {
             Ok(Rendered::Patch(blocks)) => blocks,
-            Ok(Rendered::Whole(_)) | Ok(Rendered::Sealed(_)) => panic!("expected the patch form"),
+            Ok(Rendered::Private(_)) | Ok(Rendered::Whole(_)) | Ok(Rendered::Sealed(_)) => {
+                panic!("expected the patch form")
+            }
             Err(err) => panic!("{err:?}"),
         }
     }
@@ -1308,7 +1190,7 @@ mod tests {
         let renderer = plain();
         match renderer.render("home/x", b"{{! note }}").unwrap() {
             Rendered::Whole(bytes) => assert_eq!(bytes, b""),
-            Rendered::Sealed(_) | Rendered::Patch(_) => {
+            Rendered::Private(_) | Rendered::Sealed(_) | Rendered::Patch(_) => {
                 panic!("a comment does not make a seal or a patch file")
             }
         }
@@ -1317,7 +1199,7 @@ mod tests {
     // --- the closed vocabulary -----------------------------------------------------------------
 
     #[test]
-    fn only_the_three_names_are_callable() {
+    fn only_the_declared_names_are_callable() {
         let err = refused(&plain(), "{{range 1}}");
         assert_eq!(err.code(), Code::R1);
         assert!(err.to_string().contains("`range`"));
@@ -1385,7 +1267,7 @@ mod tests {
         assert_eq!(whole(&plain(), "a{{! ~ }}b"), b"ab");
     }
 
-    // --- the three functions -------------------------------------------------------------------
+    // --- scalar functions ---------------------------------------------------------------------
 
     #[test]
     fn env_reads_a_variable_that_is_defined() {

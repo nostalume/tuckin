@@ -121,7 +121,7 @@ fn diff_with(
     let state = state::State::observe(&repo.root);
     let (plan, _) = repo.selected_plan_with(
         selectors,
-        &repo.renderer()?,
+        &repo.renderer(&vault)?,
         &vault,
         &identity,
         plan::PlanOptions::observe(&state),
@@ -196,7 +196,7 @@ fn apply_with(
 
     let (repo, vault, identity) = scan::Repo::scan_for(root)?;
     let mut edit = state::State::edit(&repo.root)?;
-    let renderer = repo.renderer()?;
+    let renderer = repo.renderer(&vault)?;
     let options = plan::PlanOptions { state: edit.observe(), overwrite, preview, confirm: true };
     let (plan, _) = repo.selected_plan_with(selectors, &renderer, &vault, &identity, options)?;
     if let Some(blocked) = out::blocked(&plan) {
@@ -255,7 +255,7 @@ pub fn status_at(root: &Path, selectors: &[String]) -> Result<String, Error> {
     let state = state::State::observe(&repo.root);
     let (plan, placements) = repo.selected_plan_with(
         selectors,
-        &repo.renderer()?,
+        &repo.renderer(&vault)?,
         &vault,
         &identity,
         plan::PlanOptions::observe(&state),

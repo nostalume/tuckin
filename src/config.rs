@@ -65,6 +65,7 @@ pub struct RawKey {
 /// Parsed configuration. Ignore globs are parsed before any repository walk.
 #[derive(Debug)]
 pub struct Config {
+    pub(crate) source: String,
     pub keys: Vec<RawKey>,
     pub(crate) ignore: Vec<IgnoreRule>,
     /// Lifted as TOML, validated where the plane is built (`data`).
@@ -216,7 +217,14 @@ impl Config {
             .collect::<Result<_, Diag>>()?;
         #[cfg(test)]
         compiled::bump();
-        Ok(Config { keys, ignore, data: raw.data, identity_file, recipients })
+        Ok(Config {
+            source: text.to_owned(),
+            keys,
+            ignore,
+            data: raw.data,
+            identity_file,
+            recipients,
+        })
     }
 }
 

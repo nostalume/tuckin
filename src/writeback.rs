@@ -6,10 +6,9 @@
 //! entry point as the deploy direction, with the admission that fits it.
 //!
 //! Nothing here re-judges an entry. `add` and `absorb` consume the scan; `absorb` reads sources
-//! and targets itself instead of consuming the plan, because judging a sealed entry opens it and
-//! collection must never need the old key. `edit` lives in its own module and loads no
-//! configuration at all, so a broken `tuckin.toml` can still be opened and fixed with the command
-//! meant to fix it.
+//! and targets itself instead of consuming the plan, so explicit recovery does not open old
+//! ciphertext. Plain `edit` lives in its own module and loads no configuration, so a broken
+//! `tuckin.toml` can still be opened and fixed with the command meant to fix it.
 
 use std::collections::BTreeSet;
 use std::env;
@@ -24,14 +23,16 @@ use pulith::local::{FileAdmission, LocalObservation, LocalPath};
 use crate::config::{CONFIG, Config};
 use crate::content::{self, SourceBlock, SourceLayout};
 use crate::diag::{Code, Diag, Error, RepositoryWrite};
-use crate::files::{OtherKind, open_regular, read_opened};
+use crate::files::{open_regular, read_opened};
 use crate::patch;
 use crate::scan::{Entry, Repo, read_source, repository_entry, repository_kind};
 use crate::seal::{Recipients, Vault};
 use crate::spell::{self, Platform, SlashText, Spell};
 use crate::state::{self, State};
 
+mod maintenance;
 mod secrets;
+mod shared;
 
 pub use secrets::SealAction;
 pub(crate) use secrets::{SealInput, change_seals};
@@ -236,10 +237,22 @@ pub fn add(root: &Path, selectors: &[String], encrypt: bool) -> Result<String, E
 /// seal: filling it requires an explicit seal write. A patch collects
 /// only its owned interval or line suffix, leaving the source's declaration intact.
 pub fn absorb(root: &Path, selectors: &[String]) -> Result<String, Error> {
+    absorb_with(root, selectors, false)
+}
+
+fn absorb_with(root: &Path, selectors: &[String], rekey: bool) -> Result<String, Error> {
     let (repo, vault, identity) = Repo::scan_for(root)?;
     let entries = repo.select_entries(selectors)?;
     let positions = repo.placements([], &identity)?;
     let mut edit = State::edit(root)?;
+    let renderer = repo.renderer(&vault)?;
+    let mut collection = Collection {
+        renderer: &renderer,
+        recipients: repo.recipients.as_ref(),
+        shared: shared::SharedUpdates::default(),
+        missing: std::collections::BTreeSet::new(),
+        rekey,
+    };
     let mut pending = Vec::new();
     let mut unresealed = String::new();
     for entry in entries {
@@ -248,21 +261,45 @@ pub fn absorb(root: &Path, selectors: &[String]) -> Result<String, Error> {
             entry,
             &positions[entry.spell.as_str()],
             edit.observe(),
-            &vault,
-            repo.recipients.as_ref(),
             &mut unresealed,
+            &mut collection,
         )? {
             pending.push(write);
         }
     }
+    collection.shared.require(&collection.missing)?;
     let mut text = String::new();
     let mut written = 0;
+    if let Some(write) = collection.shared.prepare(
+        &repo.source,
+        &renderer,
+        repo.recipients.as_ref(),
+        false,
+        rekey,
+    )? {
+        write.publish(root)?;
+        if rekey {
+            text.push_str(&format!("rekeyed\t{}\n", write.spell));
+        } else {
+            text.push_str(&write.line());
+        }
+        let limit =
+            if std::io::IsTerminal::is_terminal(&std::io::stdout()) { 6 } else { usize::MAX };
+        for label in collection.shared.labels().take(limit) {
+            text.push_str(&format!("shared\t{label}\n"));
+        }
+        written += 1;
+    }
     for item in pending {
         let result = (|| {
             if let Some(write) = item.write.as_ref() {
                 edit.forget(item.position)?;
                 write.publish(root)?;
-                text.push_str(&write.line());
+                if rekey {
+                    text.push_str(&format!("rekeyed\t{}\n", write.spell));
+                } else {
+                    text.push_str(&write.line());
+                }
                 written += 1;
             }
             edit.confirm(item.position, &item.record)
@@ -278,8 +315,20 @@ pub fn absorb(root: &Path, selectors: &[String]) -> Result<String, Error> {
         }
     }
     text.push_str(&unresealed);
-    text.push_str(&format!("updated\t{written}\n"));
+    if !rekey {
+        text.push_str(&format!("updated\t{written}\n"));
+    } else if selectors.len() != 1 || written == 0 {
+        text.push_str(&format!("files\t{written}\n"));
+    }
     Ok(text)
+}
+
+struct Collection<'a> {
+    renderer: &'a content::Renderer,
+    recipients: Option<&'a Recipients>,
+    shared: shared::SharedUpdates,
+    missing: std::collections::BTreeSet<crate::data::Address>,
+    rekey: bool,
 }
 
 struct Collected<'a> {
@@ -309,28 +358,37 @@ fn collected<'a>(
     entry: &Entry,
     position: &'a Path,
     state: &State,
-    vault: &Vault,
-    recipients: Option<&Recipients>,
     unresealed: &mut String,
+    collection: &mut Collection<'_>,
 ) -> Result<Option<Collected<'a>>, Error> {
+    let renderer = collection.renderer;
+    let vault = &renderer.vault;
+    let recipients = collection.recipients;
+    let rekey = collection.rekey;
     let source = read_source(root, &entry.spell)?;
     let layout = content::source_layout(&entry.spell, &source)?;
-    if matches!(&layout, SourceLayout::Sealed(site, _) if site.body.is_empty()) {
+    if !rekey && matches!(&layout, SourceLayout::Sealed(site, _) if site.body.is_empty()) {
         return Ok(None);
     }
-    if matches!(&layout, SourceLayout::Template) {
-        let observed = LocalPath::new(position)
-            .and_then(|path| path.inspect_entry())
-            .map_err(|error| Error::bare(format!("{}: {error}", entry.target)))?;
-        return match observed {
-            LocalObservation::Missing => Ok(None),
-            LocalObservation::File { .. } => Err(template_hole(&entry.spell)),
-            other => {
-                Err(OtherKind::from(other.kind()).not_regular(&entry.spell, &entry.target).into())
-            }
-        };
+    if !rekey
+        && matches!(&layout, SourceLayout::Template(Some(binding)) if unfilled_binding(renderer, binding))
+    {
+        return Ok(None);
     }
     let Some(mut file) = open_regular(position, &entry.spell, "target file")? else {
+        if rekey {
+            let local = matches!(&layout, SourceLayout::Sealed(..))
+                || matches!(&layout, SourceLayout::Patch(blocks) if blocks.iter().any(|b| b.block.seal.is_some()));
+            if local {
+                return Err(content::collection_error(&entry.spell, "an existing recovery target"));
+            }
+            for key in content::dependencies(&entry.spell, &source)? {
+                if let Some((address, crate::data::Stored::Sealed(_))) = renderer.data.resolve(&key)
+                {
+                    collection.missing.insert(address.clone());
+                }
+            }
+        }
         let filled = match &layout {
             SourceLayout::Sealed(site, _) => !site.body.is_empty(),
             SourceLayout::Patch(blocks) => blocks
@@ -345,15 +403,24 @@ fn collected<'a>(
     };
     let target = read_opened(&mut file, &entry.target, "target file")?;
     let file = state.file(position);
-    let mut record = state::Record::default();
+    let mut record = if rekey { file.record().clone() } else { state::Record::default() };
     let bytes = match layout {
+        SourceLayout::Plain if rekey => None,
         SourceLayout::Plain => {
             agreed(&mut record, &file, None, &target);
             Some(content::literal_source(&entry.spell, target)?)
         }
         SourceLayout::Sealed(site, span) => {
             agreed(&mut record, &file, None, &target);
-            match changed_seal(&entry.spell, vault, recipients, site.seal, &site.body, &target)? {
+            match changed_seal(
+                &entry.spell,
+                vault,
+                recipients,
+                site.seal,
+                &site.body,
+                &target,
+                rekey,
+            )? {
                 Some(body) => {
                     let mut result = Vec::with_capacity(source.len());
                     result.extend_from_slice(&source[..span.start]);
@@ -366,11 +433,31 @@ fn collected<'a>(
         }
         SourceLayout::Patch(blocks) => {
             let (bytes, captured) =
-                collect_patch(&entry.spell, &source, &blocks, &target, vault, recipients, &file)?;
+                collect_patch(&entry.spell, &source, &blocks, &target, &file, collection)?;
             record = captured;
             Some(bytes)
         }
-        SourceLayout::Template => unreachable!("handled before reading the target"),
+        SourceLayout::Template(binding) => {
+            let generated = binding.is_none();
+            if let Some(binding) = binding {
+                if !rekey || private_binding(renderer, &binding) {
+                    collect_binding(&entry.spell, &binding, None, &target, &file, collection)?;
+                    agreed(&mut record, &file, None, &target);
+                }
+            } else if rekey {
+                if private_dependencies(renderer, &entry.spell, &source)? {
+                    return Err(template_hole(&entry.spell));
+                }
+            } else if file.matches(&state::slot(None), &target) != Some(true)
+                && rendered_whole(renderer.render(&entry.spell, &source)?)? != target
+            {
+                return Err(template_hole(&entry.spell));
+            }
+            if !rekey && generated {
+                agreed(&mut record, &file, None, &target);
+            }
+            None
+        }
     };
     record.validate()?;
     let write = bytes
@@ -384,38 +471,61 @@ fn collect_patch(
     source: &[u8],
     blocks: &[SourceBlock],
     target: &[u8],
-    vault: &Vault,
-    recipients: Option<&Recipients>,
     file: &state::File<'_>,
+    collection: &mut Collection<'_>,
 ) -> Result<(Vec<u8>, state::Record), Error> {
-    if let Some(patch) = blocks.iter().find(|patch| !patch.writable) {
-        return Err(content::collection_error(
-            spell,
-            &format!("a literal body on block {}", patch.block.index),
-        ));
-    }
+    let renderer = collection.renderer;
+    let vault = &renderer.vault;
+    let recipients = collection.recipients;
+    let rekey = collection.rekey;
     let ranges =
         patch::collect_ranges(spell, blocks.iter().map(|patch| &patch.block), target, &[])?;
-    let mut record = state::Record::default();
+    let mut record = if rekey { file.record().clone() } else { state::Record::default() };
     let mut output = Vec::with_capacity(source.len());
     let mut cursor = 0;
     for (patch, range) in blocks.iter().zip(&ranges) {
         let SourceBlock { block, span, .. } = patch;
         let value = &target[range.clone()];
-        if block.seal.is_none() || !block.body.is_empty() {
+        if !rekey && patch.capture.binding().is_some_and(|b| unfilled_binding(renderer, b)) {
+            output.extend_from_slice(&source[cursor..span.end]);
+            cursor = span.end;
+            continue;
+        }
+        let shared_private = patch.capture.binding().is_some_and(|b| private_binding(renderer, b));
+        if (!rekey && block.seal.is_none())
+            || (block.seal.is_some() && (rekey || !block.body.is_empty()))
+            || shared_private
+        {
             agreed(&mut record, file, Some(&block.selector), value);
         }
         output.extend_from_slice(&source[cursor..span.start]);
-        if let Some(seal) = block.seal {
-            if !block.body.is_empty()
+        if let Some(binding) = patch.capture.binding() {
+            if !rekey || shared_private {
+                collect_binding(spell, binding, Some(&block.selector), value, file, collection)?;
+            }
+            output.extend_from_slice(&source[span.clone()]);
+        } else if !matches!(patch.capture, content::Capture::Local) && rekey {
+            if private_dependencies(renderer, spell, &source[span.clone()])? {
+                return Err(content::collection_error(spell, "an invertible body"));
+            }
+            output.extend_from_slice(&source[span.clone()]);
+        } else if !matches!(patch.capture, content::Capture::Local) {
+            if file.matches(&state::slot(Some(&block.selector)), value) != Some(true)
+                && rendered_whole(renderer.render(spell, &source[span.clone()])?)? != value
+            {
+                return Err(content::collection_error(spell, "an invertible body"));
+            }
+            output.extend_from_slice(&source[span.clone()]);
+        } else if let Some(seal) = block.seal {
+            if (rekey || !block.body.is_empty())
                 && let Some(body) =
-                    changed_seal(spell, vault, recipients, seal, &block.body, value)?
+                    changed_seal(spell, vault, recipients, seal, &block.body, value, rekey)?
             {
                 output.extend_from_slice(body.as_bytes());
             } else {
                 output.extend_from_slice(&source[span.clone()]);
             }
-        } else if block.body == value {
+        } else if rekey || block.body == value {
             output.extend_from_slice(&source[span.clone()]);
         } else {
             let encoded = content::escape(spell, value).map_err(|_| body_encoding(spell))?;
@@ -432,16 +542,84 @@ fn collect_patch(
     };
     if readback.len() != blocks.len()
         || readback.iter().zip(blocks).zip(ranges).any(|((new, old), range)| {
-            !new.writable
+            (matches!(old.capture, content::Capture::Local)
+                && !matches!(new.capture, content::Capture::Local))
                 || new.name != old.name
                 || new.block.selector != old.block.selector
                 || new.block.seal != old.block.seal
-                || (new.block.seal.is_none() && new.block.body != target[range])
+                || (matches!(old.capture, content::Capture::Local)
+                    && new.block.seal.is_none()
+                    && new.block.body != target[range])
         })
     {
         return Err(body_encoding(spell));
     }
     Ok((output, record))
+}
+
+fn rendered_whole(rendered: content::Rendered) -> Result<Vec<u8>, Error> {
+    match rendered {
+        content::Rendered::Whole(bytes) => Ok(bytes),
+        content::Rendered::Private(inner) => rendered_whole(*inner),
+        _ => Err(Error::bare("expected a whole text body")),
+    }
+}
+
+fn collect_binding(
+    spell: &str,
+    binding: &content::Binding,
+    selector: Option<&patch::Selector>,
+    current: &[u8],
+    file: &state::File<'_>,
+    collection: &mut Collection<'_>,
+) -> Result<(), Error> {
+    let renderer = collection.renderer;
+    let address = renderer.data.address(&binding.key)?;
+    if selector.is_some() && current.is_empty() {
+        return Err(content::collection_error(spell, "a nonempty dynamic patch body"));
+    }
+    if collection.rekey {
+        return collection.shared.insert(address, binding.capture(current)?);
+    }
+    let slot = state::slot(selector);
+    if file.matches(&slot, current) == Some(true) {
+        return Ok(());
+    }
+    let expected = binding.render(&renderer.value(spell, &binding.key)?.bytes)?;
+    if expected == current {
+        return Ok(());
+    }
+    if !matches!(
+        renderer.data.get(&address),
+        Some(crate::data::Stored::Plain(toml::Value::String(_)) | crate::data::Stored::Sealed(_))
+    ) {
+        return Err(content::collection_error(spell, "a shared text value"));
+    }
+    if file.matches(&slot, &expected) != Some(true) {
+        return Err(shared::conflict(
+            &address,
+            "the target and definition diverged, or no trusted baseline exists",
+        ));
+    }
+    collection.shared.insert(address, binding.capture(current)?)
+}
+
+fn private_binding(renderer: &content::Renderer, binding: &content::Binding) -> bool {
+    matches!(renderer.data.resolve(&binding.key), Some((_, crate::data::Stored::Sealed(_))))
+}
+
+fn unfilled_binding(renderer: &content::Renderer, binding: &content::Binding) -> bool {
+    matches!(renderer.data.resolve(&binding.key), Some((_, crate::data::Stored::Sealed(body))) if body.is_empty())
+}
+
+fn private_dependencies(
+    renderer: &content::Renderer,
+    spell: &str,
+    source: &[u8],
+) -> Result<bool, Error> {
+    Ok(content::dependencies(spell, source)?
+        .iter()
+        .any(|key| matches!(renderer.data.resolve(key), Some((_, crate::data::Stored::Sealed(_))))))
 }
 
 fn changed_seal(
@@ -451,7 +629,14 @@ fn changed_seal(
     seal: usize,
     ciphertext: &[u8],
     value: &[u8],
+    rekey: bool,
 ) -> Result<Option<String>, Error> {
+    if rekey {
+        return Recipients::require(recipients)?
+            .seal(value)
+            .map(Some)
+            .map_err(|failure| failure.diag(spell, seal).into());
+    }
     let current = vault.unseal(ciphertext).map_err(|failure| failure.diag(spell, seal))?;
     if current == value {
         return Ok(None);
@@ -471,15 +656,13 @@ fn body_encoding(spell: &str) -> Error {
         .into()
 }
 
-/// A whole file whose source carries a template node has no hole that holds exactly the target:
-/// writing the target back would turn every rendered value into its current text. Only a patch
-/// body is a hole inside a template.
+/// Generated text cannot be assigned to one definition without an admitted inverse.
 fn template_hole(spell: &str) -> Error {
     Diag::new(Code::Ab1, spell)
-        .missing("a hole that holds exactly the target's bytes")
-        .current("the source is a whole file with a template node")
-        .why("a rendered value has no source bytes to write back; the target would be literalized")
-        .fix("wrap the variable part in a `patch` block and leave the rest literal, or keep this entry out of the repository")
+        .missing("a reversible single-value binding")
+        .current("the source computes text without one writable definition")
+        .why("writing generated text back would destroy its references")
+        .fix("edit the referenced data in tuckin.toml, or use a single data reference for collection")
         .into()
 }
 

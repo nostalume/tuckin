@@ -713,11 +713,9 @@ fn absorb_does_not_rewrite_a_target_whose_bytes_are_already_in_the_source() {
     assert_eq!(fs::read(f.repo.path().join("home/a.txt")).unwrap(), b"a");
 }
 
-/// A whole file with a template node has no hole that holds exactly the target: writing the
-/// target back would turn the rendered value into literal text, which is the one thing the
-/// source cannot express and must not silently lose.
+/// A single shared binding stays intact when no baseline can distinguish a local change.
 #[test]
-fn absorb_refuses_a_whole_file_with_template_nodes() {
+fn absorb_refuses_an_unverified_shared_binding() {
     let f = fixture_with("[data]\nname = \"a\"\n");
     fs::write(f.repo.path().join("home/a.txt"), "hello {{name}}").unwrap();
     fs::write(f.target.path().join("a.txt"), "hello b").unwrap();
@@ -725,8 +723,8 @@ fn absorb_refuses_a_whole_file_with_template_nodes() {
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty(), "a failed run prints nothing on stdout");
     let text = String::from_utf8(out.stderr).unwrap();
-    assert!(text.starts_with("E-AB1: home/a.txt"), "{text:?}");
-    assert!(text.contains("patch"), "{text:?}");
+    assert!(text.starts_with("E-AB1: data.name"), "{text:?}");
+    assert!(text.contains("baseline"), "{text:?}");
     assert_eq!(fs::read(f.repo.path().join("home/a.txt")).unwrap(), b"hello {{name}}");
 }
 
@@ -1883,6 +1881,50 @@ fn a_gate_script_runs_once_until_its_bytes_change() {
 }
 
 #[test]
+fn gate_cache_follows_real_commits_packed_refs_and_worktrees() {
+    let f = fixture();
+    let cache = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let marker = outside.path().join("runs.txt");
+    script(f.repo.path(), (shell::gate_name(), &shell::gate_append(&marker)));
+    git_repository(f.repo.path());
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(f.repo.path())
+            .args([
+                "-c",
+                "user.name=tuckin",
+                "-c",
+                "user.email=tuckin@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    let apply = |root: &Path, expected| {
+        let out = tuckin_cached(root, &["apply"], cache.path());
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(lines(&marker), expected);
+    };
+    apply(f.repo.path(), 1);
+    apply(f.repo.path(), 1);
+    git(&["commit", "--allow-empty", "-qm", "next"]);
+    apply(f.repo.path(), 2);
+    apply(f.repo.path(), 2);
+    git(&["pack-refs", "--all", "--prune"]);
+    apply(f.repo.path(), 2);
+    git(&["checkout", "--detach", "-q", "HEAD"]);
+    apply(f.repo.path(), 2);
+    let worktree = TempDir::new().unwrap();
+    git(&["worktree", "add", "--detach", "-q", worktree.path().to_str().unwrap(), "HEAD"]);
+    apply(worktree.path(), 3);
+    apply(worktree.path(), 3);
+}
+
+#[test]
 fn gate_runs_again_when_rendered_data_changes_without_a_source_edit() {
     let f = fixture_with("[data]\nvalue = 'first'\n");
     let cache = TempDir::new().unwrap();
@@ -2825,6 +2867,342 @@ fn tuckin_secret_input(dir: &Path, args: &[&str], identity: &Path, input: &[u8])
 }
 
 #[test]
+fn shared_values_route_to_the_definition_and_absorb_without_rollback() {
+    let f = fixture_with("[data]\npassword = { seal = '' } # keep this comment\n");
+    let (_keys, identity) = identity_dir();
+    configure_seals(f.repo.path(), &identity);
+    fs::write(f.repo.path().join("home/a.txt"), "{{password}}").unwrap();
+    fs::write(f.repo.path().join("home/b.txt"), "{{password}}").unwrap();
+    fs::write(f.repo.path().join("home/joined"), "{{join password \"segment\"}}").unwrap();
+    fs::write(
+        f.repo.path().join("home/config"),
+        "{{#patch \"line\" prefix=\"password =\" name=\"backend\"}} {{quote password}}{{/patch}}",
+    )
+    .unwrap();
+    fs::write(f.target.path().join("config"), "password = \"old\"\n").unwrap();
+    let sealed = tuckin_secret_input(
+        f.repo.path(),
+        &["edit", "home/config", "--seal=backend"],
+        &identity,
+        b"first",
+    );
+    assert!(sealed.status.success(), "{sealed:?}");
+    assert!(String::from_utf8_lossy(&sealed.stdout).contains("data.password"));
+    let configured = fs::read_to_string(f.repo.path().join("tuckin.toml")).unwrap();
+    assert!(configured.contains("# keep this comment"));
+    assert!(!configured.contains("first"));
+    let key = slash(&identity);
+    let envs = [("AGE_IDENTITY_FILE", key.as_str())];
+    let first = tuckin_age(
+        f.repo.path(),
+        &[
+            "apply",
+            "--no-scripts",
+            "--overwrite",
+            "home/config",
+            "home/a.txt",
+            "home/b.txt",
+            "home/joined",
+        ],
+        &envs,
+    );
+    assert!(first.status.success(), "{first:?}");
+    assert!(String::from_utf8_lossy(&first.stdout).contains("bytes\tredacted"));
+    assert_eq!(fs::read(f.target.path().join("config")).unwrap(), b"password = \"first\"\n");
+    assert_eq!(
+        fs::read(f.target.path().join("joined")).unwrap(),
+        format!("first{}segment", std::path::MAIN_SEPARATOR).as_bytes()
+    );
+    fs::write(f.target.path().join("a.txt"), "second").unwrap();
+    for _ in 0..2 {
+        let pulled = tuckin_age(f.repo.path(), &["absorb"], &envs);
+        assert!(pulled.status.success(), "{pulled:?}");
+    }
+    assert_eq!(fs::read(f.repo.path().join("home/a.txt")).unwrap(), b"{{password}}");
+    let deployed = tuckin_age(f.repo.path(), &["apply", "--no-scripts"], &envs);
+    assert!(deployed.status.success(), "{deployed:?}");
+    assert_eq!(fs::read(f.target.path().join("b.txt")).unwrap(), b"second");
+    assert_eq!(fs::read(f.target.path().join("config")).unwrap(), b"password = \"second\"\n");
+    assert_eq!(
+        fs::read(f.target.path().join("joined")).unwrap(),
+        format!("second{}segment", std::path::MAIN_SEPARATOR).as_bytes()
+    );
+}
+
+#[test]
+fn shared_absorb_conflicts_publish_no_source_changes() {
+    let f = fixture_with("[data]\nx = \"old\"\n");
+    fs::write(f.repo.path().join("home/a"), "{{x}}").unwrap();
+    fs::write(f.repo.path().join("home/b"), "{{x}}").unwrap();
+    assert!(tuckin(f.repo.path(), &["apply", "--no-scripts"]).status.success());
+    let before = fs::read(f.repo.path().join("tuckin.toml")).unwrap();
+    fs::write(f.target.path().join("a"), "one").unwrap();
+    fs::write(f.target.path().join("b"), "two").unwrap();
+    let result = tuckin(f.repo.path(), &["absorb"]);
+    assert_eq!(result.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("E-AB1"));
+    assert_eq!(fs::read(f.repo.path().join("tuckin.toml")).unwrap(), before);
+}
+
+#[test]
+fn shared_absorb_updates_several_text_values_and_keeps_unrelated_source_bytes() {
+    let f = fixture_with(
+        "[data]\nz = '''old\ntext''' # z stays\na = 'old' # a stays\nuntouched = 'keep this spelling' # retained\n",
+    );
+    fs::write(f.repo.path().join("home/a"), "{{a}}").unwrap();
+    fs::write(f.repo.path().join("home/z"), "{{quote z}}").unwrap();
+    assert!(tuckin(f.repo.path(), &["apply", "--no-scripts"]).status.success());
+    let a = "quotes \" and a backslash \\ and a NUL \0";
+    let z = "new\r\ntext with \"quotes\"";
+    fs::write(f.target.path().join("a"), a).unwrap();
+    fs::write(f.target.path().join("z"), serde_json::to_vec(z).unwrap()).unwrap();
+    let absorbed = tuckin(f.repo.path(), &["absorb"]);
+    assert!(absorbed.status.success(), "{absorbed:?}");
+    let output = fs::read_to_string(f.repo.path().join("tuckin.toml")).unwrap();
+    let configured: toml::Table = toml::from_str(&output).unwrap();
+    assert_eq!(configured["data"]["a"].as_str(), Some(a));
+    assert_eq!(configured["data"]["z"].as_str(), Some(z));
+    assert!(output.contains("# z stays") && output.contains("# a stays"));
+    assert!(output.contains("untouched = 'keep this spelling' # retained\n"));
+    assert_eq!(fs::read(f.repo.path().join("home/z")).unwrap(), b"{{quote z}}");
+    let diff = tuckin(f.repo.path(), &["diff"]);
+    assert_eq!(diff.status.code(), Some(0), "{diff:?}");
+}
+
+#[test]
+fn shared_scope_does_not_open_unused_seals_and_public_queries_reject_private_input() {
+    let f = fixture_with("[data]\nunused = { seal = '' }\nquery = { seal = '' }\n");
+    fs::write(f.repo.path().join("home/public"), "public").unwrap();
+    fs::write(f.repo.path().join("home/query"), "{{env query}}").unwrap();
+    let public = tuckin(f.repo.path(), &["apply", "--no-scripts", "home/public"]);
+    assert!(public.status.success(), "{public:?}");
+    let refused = tuckin(f.repo.path(), &["apply", "--no-scripts", "home/query"]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("E-R1"));
+    assert!(!f.target.path().join("query").exists());
+}
+
+#[test]
+fn global_rekey_covers_shared_layers_ignored_sources_and_archives() {
+    let f = fixture_with("[data]\npw = { seal = '' }\n[data.\"@other\"]\npw = { seal = '' }\n");
+    let (_old_keys, old) = identity_dir();
+    configure_seals(f.repo.path(), &old);
+    for field in ["pw", "@other/pw"] {
+        let result = tuckin_secret_input(
+            f.repo.path(),
+            &["edit", "tuckin.toml", &format!("--seal={field}")],
+            &old,
+            b"shared",
+        );
+        assert!(result.status.success(), "{result:?}");
+    }
+    fs::write(f.repo.path().join("home/a"), "{{#seal}}{{/seal}}").unwrap();
+    let result = tuckin_secret_input(f.repo.path(), &["edit", "home/a", "--seal"], &old, b"local");
+    assert!(result.status.success(), "{result:?}");
+    fs::create_dir(f.repo.path().join("archive")).unwrap();
+    let local = fs::read_to_string(f.repo.path().join("home/a")).unwrap();
+    fs::write(f.repo.path().join("archive/copy"), local.replace("{{#seal}}", "{{ \t# seal }}"))
+        .unwrap();
+    fs::write(f.repo.path().join("root-secret"), &local).unwrap();
+    fs::write(f.repo.path().join("foreign.age"), "age-encryption.org/v1\nforeign").unwrap();
+    let cfg = f.repo.path().join("tuckin.toml");
+    let original = fs::read_to_string(&cfg).unwrap();
+    fs::write(&cfg, format!("{original}\n[[ignore]]\npaths = ['home/a', 'archive/**']\n")).unwrap();
+    let (_new_keys, new) = identity_dir();
+    let public = supply_identity(&new);
+    set_recipients(f.repo.path(), &[&public]);
+    let old_text = slash(&old);
+    let rotated =
+        tuckin_age(f.repo.path(), &["edit", "--rekey"], &[("AGE_IDENTITY_FILE", &old_text)]);
+    assert!(rotated.status.success(), "{rotated:?}");
+    assert!(String::from_utf8_lossy(&rotated.stdout).contains("definitions\t5"));
+    let new_text = slash(&new);
+    let again =
+        tuckin_age(f.repo.path(), &["edit", "--rekey"], &[("AGE_IDENTITY_FILE", &new_text)]);
+    assert!(again.status.success(), "{again:?}");
+    let wrong =
+        tuckin_age(f.repo.path(), &["edit", "--rekey"], &[("AGE_IDENTITY_FILE", &old_text)]);
+    assert_eq!(wrong.status.code(), Some(2));
+}
+
+#[test]
+fn shared_recovery_uses_target_text_without_the_old_identity() {
+    let f = fixture_with("[data]\npw = { seal = '' }\n");
+    let (_old_keys, old) = identity_dir();
+    configure_seals(f.repo.path(), &old);
+    fs::write(f.repo.path().join("home/a"), "{{quote pw}}").unwrap();
+    let result = tuckin_secret_input(f.repo.path(), &["edit", "home/a", "--seal"], &old, b"before");
+    assert!(result.status.success(), "{result:?}");
+    let old_text = slash(&old);
+    assert!(
+        tuckin_age(f.repo.path(), &["apply", "--no-scripts"], &[("AGE_IDENTITY_FILE", &old_text)])
+            .status
+            .success()
+    );
+    fs::write(f.target.path().join("a"), "\"after\"").unwrap();
+    let (_new_keys, new) = identity_dir();
+    let public = supply_identity(&new);
+    set_recipients(f.repo.path(), &[&public]);
+    let missing = slash(&old.with_file_name("missing-identity"));
+    let result = tuckin_age(
+        f.repo.path(),
+        &["absorb", "--rekey", "home/a"],
+        &[("AGE_IDENTITY_FILE", &missing)],
+    );
+    assert!(result.status.success(), "{result:?}");
+    let new_text = slash(&new);
+    let diff = tuckin_age(f.repo.path(), &["diff"], &[("AGE_IDENTITY_FILE", &new_text)]);
+    assert_eq!(diff.status.code(), Some(0), "{diff:?}");
+    fs::remove_file(f.target.path().join("a")).unwrap();
+    let before = fs::read(f.repo.path().join("tuckin.toml")).unwrap();
+    let missing =
+        tuckin_age(f.repo.path(), &["absorb", "--rekey"], &[("AGE_IDENTITY_FILE", &new_text)]);
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("E-AB1"));
+    assert_eq!(fs::read(f.repo.path().join("tuckin.toml")).unwrap(), before);
+}
+
+#[test]
+fn shared_fields_can_be_created_without_a_default_table_or_in_a_dotted_layer() {
+    for (prefix, suffix, name) in [
+        ("", "", "new"),
+        ("data.x = 'keep' # retained\n", "", "new"),
+        ("data.'@work'.x = 'keep' # retained\n", "", "@work/new"),
+        ("", "[data.x]\nseal = '' # retained\n", "new"),
+    ] {
+        let f = fixture();
+        let (_keys, identity) = identity_dir();
+        configure_seals(f.repo.path(), &identity);
+        let config = f.repo.path().join("tuckin.toml");
+        let original = fs::read_to_string(&config).unwrap();
+        fs::write(&config, format!("{prefix}{original}{suffix}")).unwrap();
+        let result = tuckin_secret_input(
+            f.repo.path(),
+            &["edit", "tuckin.toml", &format!("--seal={name}")],
+            &identity,
+            b"created",
+        );
+        assert!(result.status.success(), "{name}: {result:?}");
+        let output = fs::read_to_string(&config).unwrap();
+        assert!(prefix.is_empty() || output.contains(prefix));
+        assert!(suffix.is_empty() || output.contains(suffix));
+        let parsed: toml::Table = toml::from_str(&output).unwrap();
+        let table = if name.starts_with('@') { &parsed["data"]["@work"] } else { &parsed["data"] };
+        assert!(!table["new"]["seal"].as_str().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn shared_edit_keeps_the_active_origin_comments_and_unchanged_ciphertext() {
+    let f = fixture_with(
+        "[data]\nx = 'default' # default stays\n[data.\"@work\"]\nx = 'work' # active stays\n",
+    );
+    let (_keys, identity) = identity_dir();
+    configure_seals(f.repo.path(), &identity);
+    fs::write(f.repo.path().join("tuckin.tags"), "work\n").unwrap();
+    fs::write(f.repo.path().join("home/a"), "{{x}}").unwrap();
+    let config = f.repo.path().join("tuckin.toml");
+    let original = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        format!("\u{feff}{}", original.trim_end_matches('\n').replace('\n', "\r\n")),
+    )
+    .unwrap();
+    let edit =
+        tuckin_secret_input(f.repo.path(), &["edit", "home/a", "--seal"], &identity, b"secret");
+    assert!(edit.status.success(), "{edit:?}");
+    assert!(String::from_utf8_lossy(&edit.stdout).contains("data.\"@work\".x"));
+    let first = fs::read(&config).unwrap();
+    let invalid = tuckin_secret_input(
+        f.repo.path(),
+        &["edit", "tuckin.toml", "--seal=@work"],
+        &identity,
+        b"secret",
+    );
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid.stderr).starts_with("E-G1"));
+    assert_eq!(fs::read(&config).unwrap(), first);
+    let same =
+        tuckin_secret_input(f.repo.path(), &["edit", "home/a", "--seal"], &identity, b"secret");
+    assert!(same.status.success(), "{same:?}");
+    assert!(String::from_utf8_lossy(&same.stdout).starts_with("unchanged\t"));
+    assert_eq!(fs::read(&config).unwrap(), first);
+    let create = tuckin_secret_input(
+        f.repo.path(),
+        &["edit", "tuckin.toml", "--seal=new"],
+        &identity,
+        b"created",
+    );
+    assert!(create.status.success(), "{create:?}");
+    let output = fs::read_to_string(&config).unwrap();
+    assert!(output.starts_with('\u{feff}') && !output.ends_with('\n'));
+    assert!(!output.replace("\r\n", "").contains('\n'), "{output:?}");
+    assert!(output.contains("x = 'default' # default stays\r\n"));
+    assert!(output.contains("# active stays"));
+    let parsed: toml::Table = toml::from_str(&output).unwrap();
+    assert!(parsed["data"]["new"]["seal"].as_str().is_some());
+    assert!(parsed["data"]["@work"]["x"]["seal"].as_str().is_some());
+}
+
+#[test]
+fn unfilled_shared_values_are_skipped_by_absorb_and_counted_by_rekey() {
+    let f = fixture_with("[data]\npw = { seal = '' }\n");
+    fs::write(f.repo.path().join("home/a"), "{{pw}}").unwrap();
+    fs::write(
+        f.repo.path().join("home/b"),
+        "{{#patch \"line\" prefix=\"password=\"}}{{pw}}{{/patch}}",
+    )
+    .unwrap();
+    fs::write(f.target.path().join("a"), "private").unwrap();
+    fs::write(f.target.path().join("b"), "password=private\n").unwrap();
+    let before = fs::read(f.repo.path().join("tuckin.toml")).unwrap();
+    let absorbed = tuckin_age(f.repo.path(), &["absorb"], &[]);
+    assert!(absorbed.status.success(), "{absorbed:?}");
+    assert_eq!(absorbed.stdout, b"updated\t0\n");
+    let rotated = tuckin_age(f.repo.path(), &["edit", "--rekey"], &[]);
+    assert!(rotated.status.success(), "{rotated:?}");
+    assert_eq!(rotated.stdout, b"definitions\t0\nunfilled\t1\n");
+    assert_eq!(fs::read(f.repo.path().join("tuckin.toml")).unwrap(), before);
+}
+
+#[test]
+fn private_script_input_is_rejected_before_deployment_without_opening_it() {
+    let f = fixture_with("[data]\npw = { seal = '' }\n");
+    fs::write(f.repo.path().join("home/a"), "public").unwrap();
+    let (name, _) = shell::mark();
+    script(f.repo.path(), (name, "{{quote pw}}"));
+    let rejected = tuckin_age(f.repo.path(), &["apply"], &[]);
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&rejected.stderr).starts_with("E-R1: scripts/"));
+    assert!(!f.target.path().join("a").exists());
+}
+
+#[test]
+fn rekey_prepares_every_definition_before_publishing_any_source() {
+    let f = fixture_with("[data]\npw = { seal = '' }\n");
+    let (_keys, identity) = identity_dir();
+    configure_seals(f.repo.path(), &identity);
+    fs::write(f.repo.path().join("home/a"), "{{#seal}}{{/seal}}").unwrap();
+    let filled =
+        tuckin_secret_input(f.repo.path(), &["edit", "home/a", "--seal"], &identity, b"local");
+    assert!(filled.status.success(), "{filled:?}");
+    let config = f.repo.path().join("tuckin.toml");
+    let original = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("{original}\n[data.\"@inactive\"]\nbroken = {{ seal = 'AAAA' }}\n"))
+        .unwrap();
+    let before = fs::read(f.repo.path().join("home/a")).unwrap();
+    let config_before = fs::read(&config).unwrap();
+    let identity_text = slash(&identity);
+    let failed =
+        tuckin_age(f.repo.path(), &["edit", "--rekey"], &[("AGE_IDENTITY_FILE", &identity_text)]);
+    assert_eq!(failed.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("data.\"@inactive\".broken"));
+    assert!(failed.stdout.is_empty());
+    assert_eq!(fs::read(f.repo.path().join("home/a")).unwrap(), before);
+    assert_eq!(fs::read(&config).unwrap(), config_before);
+}
+
+#[test]
 fn named_seal_collects_only_the_selected_body() {
     let f = fixture();
     let (_keys, identity) = identity_dir();
@@ -3607,7 +3985,7 @@ fn windows_private_files_create_replace_and_repair_a_sealed_target() {
         &envs,
     );
     assert!(apply.status.success(), "{apply:?}");
-    assert_eq!(apply.stdout, b"created\t1\noverwritten\t2\nunchanged\t0\nbytes\t21\n");
+    assert_eq!(apply.stdout, b"created\t1\noverwritten\t2\nunchanged\t0\nbytes\tredacted\n");
     print!("{}", String::from_utf8_lossy(&apply.stdout));
     for name in targets {
         assert_eq!(fs::read(f.target.path().join(name)).unwrap(), b"fixture");

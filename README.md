@@ -4,6 +4,8 @@
 
 Keep one dotfiles repository for all your machines. Tuckin can deploy a file you own, change a few lines in a file an application maintains, and keep secrets encrypted in the repository.
 
+This guide describes this source tree. For the exact behavior below, use a [build of this checkout](#build); the installation links identify packaged release versions.
+
 [Install](#install) · [Your first file](#first) · [Paths](#repository) · [Tags](#templates) · [Patches](#patch) · [Secrets](#seals) · [Scripts](#scripts)
 
 <a id="install"></a>
@@ -130,7 +132,7 @@ Run `tuckin diff --patch home/.tuckin-demo`. Switching from whole-file ownership
 
 <a id="seals"></a>
 
-## Store a secret as ciphertext
+## Store and share secrets
 
 Create another test file at `~/.tuckin-demo-token`, with a fake token such as `demo-value`. Run these commands from the demo repository.
 
@@ -138,15 +140,75 @@ Create another test file at `~/.tuckin-demo-token`, with a fake token such as `d
 tuckin init --key
 tuckin add --encrypt home/.tuckin-demo-token
 tuckin diff --patch home/.tuckin-demo-token
+tuckin apply --no-scripts home/.tuckin-demo-token
 ```
 
-The repository now has a `seal` block in place of the token. Tuckin creates or reuses a local private identity and can set its public key in `tuckin.toml`. Keep the private identity and its backup outside the repository. To update the file interactively, set `EDITOR` to a trusted editor that waits for the file to close and run `tuckin edit home/.tuckin-demo-token`. On Windows, this needs Tuckin 0.1.2 or later and a local NTFS temporary directory. To manage a token within a larger file, give its patch a name and use `tuckin edit PATH --seal=NAME`. See [identity paths and recovery](docs/spec.md#seals) when moving to another machine.
+The repository now has a `seal` block in place of the token. Add records the file; apply also protects its deployed copy. Tuckin creates or reuses a local private identity and, on first setup, puts its public recipient in `tuckin.toml`. Keep the private identity and its backup outside the repository. No external encryption program is needed. You can set top-level `identity_file = "~/.config/age/keys.txt"` to make the location explicit. Recipients are public; they can stay in Git.
+
+To edit this whole-file secret, set `EDITOR` to a trusted editor that waits for the file to close and run `tuckin edit home/.tuckin-demo-token`. Tuckin uses a private temporary directory; on Windows it must be on local NTFS. For one-line input without an editor, use `tuckin edit home/.tuckin-demo-token --seal`.
+
+### One password, two consumers
+
+Keep a shared password in one definition. Add `webdav_password` to the demo repository's existing `[data]` table, or create the table as shown.
+
+```toml
+[data]
+webdav_password = { seal = "" }
+```
+
+Create a test target at `~/.tuckin-demo-client.toml` containing `theme = "light"`. In the repository, create `home/.tuckin-demo-client.toml` with this patch. It inserts the password above the theme if it is missing, and updates it on later runs.
+
+```handlebars
+{{#patch "line" name="auth" prefix="password =" insert_before="theme ="}} {{quote webdav_password}}{{/patch}}
+```
+
+Create another source, `home/.tuckin-demo-password`, containing just this reference:
+
+```handlebars
+{{webdav_password}}
+```
+
+Now fill the password once. Type a fake value such as `demo-value` at the hidden prompt.
+
+```text
+tuckin edit home/.tuckin-demo-client.toml --seal=auth
+tuckin diff
+tuckin apply --no-scripts home/.tuckin-demo-client.toml home/.tuckin-demo-password
+```
+
+The edit receipt names `tuckin.toml` and `data.webdav_password`: `auth` selects the patch, whose reference leads to that definition. The TOML target gets `password = "demo-value"`; its theme stays. The second target gets the raw value. `quote` supplies the quotes and escapes needed for a JSON or TOML string. Source newlines remain literal, so a final newline in the second source also appears in its target. Both targets are private and their previews hide the contents.
+
+Use the same pattern for a shared username, either as a public string or as another sealed definition. Give a backup repository's independent encryption password a different data key. Sharing follows explicit references, never matching password text.
+
+### Collect a local change
+
+In the test client's target, change the line to `password = "new-demo-value"`, then run:
+
+```text
+tuckin absorb home/.tuckin-demo-client.toml
+tuckin diff
+tuckin apply --no-scripts home/.tuckin-demo-password
+```
+
+Absorb updates the encrypted definition and preserves the patch reference. The other target remains unchanged until apply reaches it. Repeating absorb does not collect that old copy back over the new value. If two consumers were independently changed to different passwords, absorb stops before writing sources. Choose the trusted one explicitly with `tuckin absorb home/.tuckin-demo-client.toml --seal=auth`, then apply to the other consumer. With no deployment record, use the same explicit selection or edit the definition directly:
+
+```text
+tuckin edit tuckin.toml --seal=webdav_password
+```
+
+### Change a key or recover a value
+
+`tuckin edit --rekey` preserves plaintext and re-encrypts every native seal in the working tree, including ignored sources and inactive data layers. A normal rotation keeps the old identity, first encrypts to old and new recipients, then switches to the new identity and encrypts to new recipients only. Follow the [two-stage rotation procedure](docs/spec.md#rotation) before retiring a key.
+
+If the old identity is lost but a trusted deployed copy remains, configure the replacement recipients and use `tuckin absorb home/.tuckin-demo-client.toml --seal=auth --rekey`. This takes the current target as the new value without opening the old ciphertext. `absorb --rekey` can recover multiple selected targets when their shared values agree; it cannot recover secrets that have no readable copy. The [specification](docs/spec.md#seals) defines selection, empty values, and failure effects.
 
 <a id="scripts"></a>
 
 ## Run setup after deployment
 
 For a trusted repository, place a setup script such as `scripts/gate-10-setup.ps1` in `scripts/`. That example uses PowerShell 7. `tuckin apply` writes files first and then runs setup. A successful `gate-` script can be reused on a later apply. Use `tuckin apply --no-scripts` whenever you only want file changes.
+
+Install the script's runtime before applying: `.ps1` needs `pwsh` (PowerShell 7), `.sh` needs `sh`, `.py` needs Python 3, and `.lua` needs Lua. A missing required runtime stops the operation before file writes. See [interpreter dispatch](docs/spec.md#scripts) for the complete selection rules.
 
 <a id="cli"></a>
 <a id="deployment"></a>

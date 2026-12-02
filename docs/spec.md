@@ -2,7 +2,7 @@
 
 [简体中文](spec.zh-CN.md) · [Tutorial](../README.md) · [Architecture](architecture.md)
 
-This document defines the repository format, command effects, and observable failures. Examples in the tutorial use these rules.
+This document defines the current source tree's repository format, command effects, and observable failures. The tutorial teaches operations using this contract.
 
 <a id="repository"></a>
 
@@ -33,7 +33,11 @@ CLI selectors use repository spellings. Both separators are accepted, leading `.
 
 Each `[[ignore]]` rule supplies `paths` and may supply one `platform` and a list of `tags`. A rule applies when its platform matches and all listed tags are active. Omitted conditions impose no restriction. `posix` matches any non-Windows platform. A path is excluded if any applicable glob matches its repository spelling, including in the script phase. A directory match applies to that spelling. Exclude descendants explicitly with a pattern such as `notes/**`.
 
-`[data]` contains scalar strings, integers, floats, and booleans, with flat override tables named `@NAME`. The evaluation order is defaults, the current OS layer (`@windows`, `@linux`, `@macos`, or the current OS name), then active tag layers in file order. A layer applies once at its first position, and later layers replace earlier values by key. Missing layers contribute nothing. Arrays, dates, nested layer tables, and invalid layer shapes produce `E-G1`.
+`[data]` contains flat definitions: a string, integer, float, boolean, or a table with exactly one string member, `{ seal = "..." }`. A shared seal contains canonical single-line Base64 of binary age ciphertext; `""` is an unfilled placeholder. Its plaintext must be UTF-8 text. Use a local whole-file seal for binary secrets. Invalid Base64 or definition shape produces `E-G1` when loading data. Ciphertext is opened only when needed; an unused seal does not require an identity. An opened shared value that is not UTF-8 produces `E-R1`.
+
+Override tables are named `@NAME`. Selection order is defaults, the current OS layer (`@windows`, `@linux`, `@macos`, or the current OS name), then active tag layers in file order. A layer applies once at its first position. A later layer replaces the entire definition, including its public/private classification. Missing layers contribute nothing. Arrays, dates, arbitrary nested tables, and invalid layer shapes produce `E-G1`.
+
+A definition is identified by its data key and its original default or named layer. Effective names retain this origin. Values are not recursively rendered, and identical plaintext or ciphertext does not establish sharing. `{{name}}` references either a public scalar or a shared seal. `{ seal = "..." }` declares storage; `{{#seal}}...{{/seal}}` declares an independent local body. A seal block takes no data key.
 
 A non-UTF-8 source, or a UTF-8 source without `{{`, is copied byte for byte. For a parsed text source Tuckin accepts scalar references, comments, and the following helpers. Missing input, unknown or unsupported syntax, and helper failures produce `E-R1`. Output is unescaped text from one rendering pass.
 
@@ -43,9 +47,10 @@ A non-UTF-8 source, or a UTF-8 source without `{{`, is copied byte for byte. For
 | `{{env "NAME"}}` | Read a defined UTF-8 environment value. Use public values in templates. |
 | `{{which "program"}}` | Resolve a program from the executable search path. |
 | `{{join "a" "b"}}` | Join at least two arguments with the platform's path separator. |
+| `{{quote name}}` | Encode the scalar's text as a canonical double-quoted JSON/TOML string. |
 | `{{! comment }}` | Emit nothing. |
 
-Helper arguments are bare data keys or string, integer, and boolean literals. A key can refer to any supported scalar. A single backslash immediately before `{{` makes the opening braces literal. A run of two or more loses one backslash and leaves the tag active. Output introduced by a value or a helper is used as bytes. The same template rules apply to admitted scripts.
+Helper arguments are bare data keys or string, integer, and boolean literals. A key can refer to any supported scalar. A single backslash immediately before `{{` makes the opening braces literal. A run of two or more loses one backslash and leaves the tag active. Output introduced by a value or a helper is used as bytes. `quote` emits JSON string escaping, with DEL encoded as `\u007f`; it adds the surrounding quotes and performs no target-language parsing. Bare references, fixed text, `quote`, and `join` preserve a participating seal's privacy. Private arguments to `env` or `which` are refused before opening them or making the query. Scripts accept only whole public templates; any local seal, patch form, or shared sealed dependency is refused with `E-R1` before target publication, even if that seal is unfilled.
 
 <a id="patch"></a>
 
@@ -70,38 +75,96 @@ A missing target, an absent or ambiguous required locator, an invalid search ran
 
 ## Seals and identities
 
-A `seal` block takes no arguments and holds canonical single-line Base64 of binary age ciphertext. It is the entire file declaration or the exclusive content of a patch body. An invalid block or invalid Base64 produces `E-R1`. An empty seal can be filled explicitly. Planning deployment with an empty seal fails. The presence of any seal makes the entire target private and redacts content and byte length from its detailed diff. Patch locators are public.
+### Representation and access
 
-New ciphertext uses the nonempty list of valid age X25519 public keys in `recipients`, with duplicates collapsed. Missing recipients prevent new ciphertext. Opening existing ciphertext only needs a matching local identity. Resolve the identity by `AGE_IDENTITY_FILE`, then `identity_file`, then `~/.config/age/keys.txt`. The configured path is absolute or begins with `~/` followed by normal path components. `AGE_PASSPHRASE` supplies the passphrase for an existing passphrase-protected identity. Missing or unusable identity, missing or wrong passphrase, nonmatching identity, unfilled seal, and damaged ciphertext produce distinct `E-E1` reasons.
+A local `seal` block takes no arguments and holds canonical single-line Base64 of binary age ciphertext. It occupies the entire source file or an exclusive patch body. Invalid local syntax or Base64 produces `E-R1`. Shared seals use the data representation above. An empty ciphertext body is unfilled, not an encryption of empty plaintext. Deployment needing either unfilled form fails with `E-E1`. Nonempty ciphertext may legitimately decrypt to empty bytes.
 
-`init --key` resolves the same identity location. It can create a missing identity privately without replacing another file. An existing unusable identity fails and is kept. If recipients are absent and the identity holds exactly one distinct key, the command binds that public key using the observed configuration. Multiple distinct keys require explicit selection. When recipients already exist the command reports local public keys for an explicit policy change and keeps the configured recipients. A created identity can survive failure to publish recipients and be reused on retry. Changing recipients only affects new ciphertext. A newly created key cannot open old seals addressed to a lost identity.
+A local seal or any participating shared seal makes the entire target private. Its content, digest and byte length are omitted from previews and Debug output. Patch locators and definition addresses remain public. An actual apply publication containing private content changes the summary's `bytes` value from an integer to `redacted`; counts remain numeric. A batch with no private publication retains a numeric byte total.
 
-A successful private publication creates or replaces the entire target with owner read/write access, using mode `0600` on POSIX and a protected owner-access DACL on local NTFS. The planner checks support for private publication. A known unsupported target produces `E-P1` before file publication. Equal bytes with insufficient protection are scheduled for replacement.
+New ciphertext uses the nonempty list of valid age X25519 public keys in `recipients`, with duplicates collapsed. Missing recipients prevent new ciphertext. Opening existing ciphertext only needs a matching local identity. Resolve the identity by `AGE_IDENTITY_FILE`, then `identity_file`, then `~/.config/age/keys.txt`. A configured path is absolute or begins with `~/` followed by normal path components. `AGE_PASSPHRASE` supplies the passphrase for an existing passphrase-protected identity. Missing or unusable identity, missing or wrong passphrase, nonmatching identity, unfilled seal, and damaged ciphertext have distinct `E-E1` reasons. Private identities stay outside the repository and reserved destinations; public recipients may be committed.
 
-| Operation | Selected bytes and effect |
+`init --key` resolves the same identity location and creates a missing identity privately without replacement. An existing unusable file fails and is kept. If recipients are absent and the identity holds exactly one distinct key, it conditionally binds that public key in the configuration. Multiple distinct keys require explicit recipient policy. If recipients already exist, it reports local public keys and leaves policy unchanged. An identity created before configuration publication fails remains reusable. Changing the identity path or recipients does not migrate ciphertext or replace any private key.
+
+Private publication creates or replaces the whole target with owner read/write access: `0600` on POSIX, a protected owner-access DACL on local NTFS. Known unsupported private publication fails with `E-P1` before target publication. Equal bytes with insufficient protection schedule a replacement.
+
+### Selecting and editing a definition
+
+`--seal` requires exactly one repository file. `NAME` is resolved within that file:
+
+| File | Selection |
 | --- | --- |
-| `add --encrypt PATH…` | Adopt existing regular targets into new whole-file seals. Encryption requires recipients and can run without opening an identity. |
-| `edit PATH --seal[=NAME]` | Read nonempty hidden input or raw stdin and seal the selected body. |
-| `absorb PATH --seal[=NAME]` | Read nonempty bytes from the existing target or its selected range. |
-| `edit PATH --rekey` | Open all filled seals in the source and re-encrypt their plaintext for the current recipients. |
-| `absorb PATH --rekey` | Collect the existing target bytes for all filled seals and re-encrypt them for the current recipients. The old identity is unnecessary. |
-| `edit` or `absorb` with both switches | Force fresh encryption of the selected body using the corresponding input, without opening old ciphertext. |
+| `tuckin.toml` | A data key selects its current effective definition. `@layer/key` selects an explicit layer. Omitting NAME selects the sole effective sealed definition; otherwise NAME is required. Explicit edit can create a missing default key or an explicitly named layer/key. A layer alone is not a writable definition. |
+| Patch source | `NAME` selects a unique patch name. Without a name the file must have one patch. A literal/local sealed body is edited there; a single-value binding forwards to its data definition. The patch name need not equal the data key. |
+| Whole-file source | Without a name, select its local seal or single-value binding. Generated multi-input text is not a writable definition. |
 
-Explicit sealing and rekeying require one exact source file. Bare `--seal` selects a whole-file seal or the sole patch. `--seal=NAME` selects a named patch. A patch must have a literal body or a seal to be explicitly sealed. Changing a filled seal without `--rekey` opens its old ciphertext to retain it when the plaintext is equal. Ordinary target collection has the same ciphertext retention rule. Output is `sealed` or `unchanged` with the path and the selected patch name when present. Standalone `--rekey` reports `rekeyed` and the path. Interactive `edit` of a sealed source requires a blocking editor. It creates an owner-only temporary directory outside the repository, and publishes its plaintext draft privately. On Windows this requires a local NTFS temporary directory and gives new files in the session an inheritable owner-only ACL. Tuckin removes the session before publishing a successful edit, and attempts cleanup on failure. Choose a trusted editor that keeps temporary copies inside the session. If a private directory is unavailable, use explicit seal input.
+A binding contains exactly one bare data reference or `quote` of one reference, optionally surrounded by fixed literal text and comments. It may occur in a whole source or a patch body. Capture removes fixed prefix/suffix bytes, then reverses the codec. Quoted capture accepts only the exact canonical spelling emitted by `quote`. Semantically equivalent alternate escapes are refused with `E-AB1`. Raw capture requires UTF-8. Repeated references, multiple inputs and helper computations such as `join`, `env` and `which` have no general inverse. Public non-string scalars retain forward rendering; ordinary absorb does not change their types.
 
-Changing recipients or rekeying the working tree leaves historical ciphertext in earlier commits. If the old key is unavailable, recovery requires a matching identity, a trusted deployed copy, or the original plaintext.
+| Operation | Input and effect |
+| --- | --- |
+| `add --encrypt PATH…` | Adopt exact regular targets into new independent whole-file seals, using recipients without opening an identity. |
+| `edit FILE --seal[=NAME]` | Seal nonempty hidden terminal input or exact redirected stdin. For a shared binding, input is the definition value before quote and fixed affixes. |
+| `absorb FILE --seal[=NAME]` | Use the selected deployed file or patch range as authoritative input. Reverse a shared binding and update its definition. `tuckin.toml` itself has no deployment target. |
+| Either command with `--seal[=NAME] --rekey` | Encrypt the corresponding new input without opening old ciphertext; this may change plaintext. |
+| `edit --rekey [PATH…]` | Preserve plaintext and rotate the selected ciphertext inventory, as defined below. |
+| `absorb --rekey [PATH…]` | Recover selected active local/shared sealed values from current targets without opening old ciphertext. |
+
+A filled seal updated without `--rekey` is opened to retain its ciphertext if plaintext is equal. Empty placeholders can be filled explicitly. Empty interactive/stdin input is refused without writing; target capture may supply a legitimate empty whole value or quoted empty string. The resulting selected patch must remain representable: a dynamic body cannot become empty and a line body cannot gain CR/LF. A raw empty shared patch therefore fails, while a quoted empty string is nonempty source output.
+
+Shared edits preserve consumer references, report the actual definition in `tuckin.toml`, and do not deploy other consumers. Existing values are replaced by source span; new definitions use Tuckin's TOML editor. Unrelated comments and key spelling are retained, as are a BOM, a uniform CRLF style, and the absence of a final newline. Arbitrarily mixed newline styles are not promised. Ordinary `edit` opens declaration text; a shared seal is edited through explicit selection. Interactive local-seal editing uses a blocking `EDITOR`, a private temporary directory outside the repository, cleanup before successful ciphertext publication, and explicit cleanup on ordinary failures. A cleanup failure names the session path and a removal remedy, retaining any original error. Windows requires local NTFS and gives in-session editor copies an inheritable owner-only ACL. The editor must keep temporary copies inside that trusted session.
+
+<a id="rotation"></a>
+
+### Inventory, rotation, and recovery
+
+With no paths, `edit --rekey` includes every sealed data definition in every layer, local seals under all declared mapping roots even when excluded from deployment, and native whole-file seal archives elsewhere in the working tree, including at its root. Git metadata, tags and scripts are excluded; directory links are not traversed. Other files or third-party `.age` files are not adopted by extension or matching content. An archive beginning with a recognizable whole-seal declaration but containing damaged syntax fails instead of silently disappearing from the inventory. Bytes no longer recognizable as a native declaration are outside that discovery guarantee.
+
+Paths select source files or directory prefixes and their effective shared dependencies. Selecting `tuckin.toml` includes all its sealed layers. Dependencies are discovered without executing helpers or scripts. Every supplied selector must match an inventory path; a matched scope with no filled seals succeeds with zero work. An unfilled definition is skipped and counted. Identity location remains reserved. This operation reads no deployment targets.
+
+A rotation opens and prepares all selected filled definitions before the first source publication. A preparation failure writes zero sources. Each actual source file is conditionally published once, preserving its original-content condition. Later I/O failure keeps and reports the completed prefix; there is no transaction over multiple files. Filled definitions receive fresh ciphertext even if plaintext is unchanged.
+
+A two-stage key rotation maintains readability at each publication boundary:
+
+1. Retain the old identity. Create the replacement at a different outside-repository identity path with `init --key`, then add its reported public key alongside the old key in `recipients`. Select the old identity and run `tuckin edit --rekey` to completion.
+2. Select the new identity, remove the old recipient, and run `tuckin edit --rekey` to completion. Retire the old identity only after this succeeds.
+
+The first stage's completed and uncompleted files remain readable by the old identity. After that stage completes, the second stage's entire working tree remains readable by the new identity. Switching identity before the first stage completes breaks this condition. Rekeying preserves plaintext, not ciphertext bytes, and does not change business passwords or revoke access to historical commits.
+
+`absorb --rekey` instead takes current target values as recovery input. No paths means all active deployment entries, not the complete ciphertext inventory. Selected reversible consumers of one shared definition must supply identical decoded values. A missing shared consumer is tolerable only if another selected reversible consumer supplies that definition; a missing required local sealed target fails. Private generated text without an inverse fails. Absent usable plaintext or a matching identity cannot be repaired by creating a new key. Recovery does not claim to cover inactive layers or archives without target copies.
+
+Explicit seal receipts use `sealed` or `unchanged`, the actual source path and the selected patch name or data address. Rotation receipts use `rekeyed` paths, bounded to six samples on a terminal; a global rotation or a result writing other than one source file adds `definitions`, and skipped placeholders add `unfilled`. A target recovery reports written source files and shared addresses; recovery adds a `files` count when the number of selectors is not one or no source was written. Failed publication reports actual completed file count and the stopping path, never prepared-but-unpublished definitions.
 
 <a id="deployment"></a>
 
 ## Planning and publication
 
-`status`, `diff`, and `apply` share a plan. An existing byte range may be replaced if its contents match the last confirmed bytes or the user selects that exact source with `--overwrite`. A record is valid only under the current local key. A missing, unreadable, or unauthenticated record grants no overwrite permission. A whole-file source can create a missing target. A patch may insert a missing line when its locator admits insertion, or fill an empty interval between matched boundaries. Patch ranges are compared independently, so edits outside those ranges do not block deployment. Identical sealed bytes may still need an owner-only access repair.
+`status`, `diff`, and `apply` share a plan. An existing byte range may be replaced if its contents match the last confirmed bytes or the user selects that exact source with `--overwrite`. A record is valid only under the current local key. A missing, unreadable, or unauthenticated record grants no overwrite permission. A whole-file source can create a missing target. A patch may insert a missing line when its locator admits insertion, or fill an empty interval between matched boundaries. Patch ranges are compared independently, so edits outside those ranges do not block deployment. Identical private plaintext may still need an owner-only access repair.
 
 A blocked plan writes zero targets and starts no scripts. Publication checks for a free position for creation and the observed full-file digest for replacement. This also applies to `--overwrite`. The digest check and replacing rename are distinct operations. A failure after publication starts retains and reports the completed writes. Only declared destinations enter the plan.
 
-Local records contain keyed fingerprints scoped to the repository, resolved destination, and managed range. Matching observations made by `apply` and successful publications can establish a record. Ordinary `absorb` records the values it successfully represents. Before changing managed contents, the writing command invalidates the old record. If interrupted before the new record is saved, the next run treats differing bytes as unverified. `diff` and `status` only read records. Records live under `tuckin/deployments-v1` in the local data directory. `TUCKIN_STATE_DIR` may select an absolute base outside the repository. A managed destination cannot occupy that state tree.
+Local records contain keyed fingerprints scoped to the repository, resolved destination, and managed range. Matching observations made by `apply` and successful publications can establish a record. Ordinary `absorb` records the values it successfully represents. Before attempting a target replacement, apply invalidates its old record. Source write-back uses the confirmation order defined below. If interrupted before the new record is saved, the next run treats differing bytes as unverified. `diff` and `status` only read records. Records live under `tuckin/deployments-v1` in the local data directory. `TUCKIN_STATE_DIR` may select an absolute base outside the repository. A managed destination cannot occupy that state tree.
 
-`add` requires exact, mapped, non-metadata paths with existing regular targets and absent sources. It prepares the batch before publishing. An ordinary `absorb` updates existing sources from targets. It writes back whole literal files and eligible owned patch bytes, preserving locator syntax and ciphertext when unchanged. It skips missing targets and unfilled seals, and reports `unresealed` when a missing target leaves filled ciphertext in place. A body with generated bytes that cannot be represented as literal source is refused with `E-AB1`. A failed preparation publishes nothing. A subsequent publication failure retains the completed source writes.
+`add` requires exact, mapped, non-metadata paths with existing regular targets and absent sources. It prepares the batch before publishing. Source writes use the digest of the source snapshot; a failed preparation publishes nothing, and a later publication failure keeps completed writes.
+
+<a id="absorb"></a>
+
+### Collecting shared changes
+
+Ordinary `absorb` writes back literal whole files and representable local patch bodies. Filled local seals retain ciphertext when their plaintext is equal. Missing targets and unfilled seals are skipped, not interpreted as deletion. A missing target that leaves filled local ciphertext in place reports `unresealed`.
+
+For a shared single-value binding, let S be the current definition rendered through that binding, T the observed target range, and B the authenticated fingerprint last confirmed for that target and locator. No previous plaintext is persisted.
+
+| Observation | Effect |
+| --- | --- |
+| T matches B | Keep the definition; an unchanged old consumer must not overwrite a newer shared value. This case does not require opening S. |
+| T = S | Keep the definition and confirm the observation. |
+| S matches B, T differs | Capture T as a candidate for the original definition. |
+| Missing B with T differing from S, or both S and T differ from B and from each other | `E-AB1`; choose authoritative input explicitly. |
+
+Candidates are grouped by original definition, not by consumer path or text equality. Identical candidates coalesce; different candidates for one definition fail the entire preparation before source writes. A complex generated consumer is preserved when T matches B or its current rendered value; differing text with no admitted inverse fails with `E-AB1`.
+
+After all candidates are prepared, publish each actual source once, then confirm associated target observations, including selected unchanged old copies. Unselected consumers retain their records. A partial publication or record failure reports completed writes; retries may conservatively require explicit selection. Absorb does not deploy other consumers, so a subsequent diff may show them pending. Repeating the same absorb cannot turn an unchanged old consumer into a rollback candidate.
+
+Explicit `absorb FILE --seal[=NAME]` chooses the selected target as authoritative, bypassing baseline ambiguity. It encrypts at the resolved definition and leaves references intact. Without `--rekey` a filled old seal must still open; adding it permits replacement from trusted input without that old identity.
 
 <a id="scripts"></a>
 
@@ -119,7 +182,9 @@ Scripts are regular files immediately under root `scripts/`. Admitted directorie
 
 The explicit runtimes read the script file directly and are selected by extension independently of shebangs. On Windows the selected shells must handle native paths. A required runtime that cannot be resolved fails before file publication with `E-P1`. After file publication, scripts run in filename byte order in the repository root, with the invoking account's permissions and environment. A script failure stops execution and keeps effects already completed. File selectors leave the script phase enabled. `--no-scripts` skips even reading the scripts directory.
 
-A file named with the `gate-` prefix can reuse a successful run at the same repository position, Git state, script name, dispatch, and rendered bytes. Only misses need a runtime. New successes are recorded after the entire script phase succeeds. An unavailable, invalid, or unwritable cache can cause reruns. `TUCKIN_CACHE_DIR` can select a cache directory outside the repository. Ordinary scripts run on every enabled apply.
+Internal interpreter probes have a five-second deadline and a 64 KiB combined stdout/stderr limit per process. Standard input is closed; timed-out or excessive probes are stopped and reaped, and their candidate is unusable. These limits do not apply to user scripts or editors.
+
+A file named with the `gate-` prefix can reuse a successful run at the same repository position, resolved Git commit, script name, dispatch, and rendered bytes. Git identity is the actual SHA-1 or SHA-256 commit named by HEAD, including detached HEAD, loose or packed refs, and linked worktrees. A new commit on the same branch invalidates prior hits; another branch or detached HEAD at the same commit can reuse them. Unresolvable or oversized Git metadata disables caching, while a repository without `.git` retains a stable non-Git identity. Only misses need a runtime. New successes are recorded after the entire script phase succeeds. An unavailable, invalid, or unwritable cache can cause reruns. `TUCKIN_CACHE_DIR` can select a cache directory outside the repository. Ordinary scripts run on every enabled apply.
 
 <a id="cli"></a>
 
@@ -132,7 +197,7 @@ A file named with the `gate-` prefix can reuse a successful run at the same repo
 | `status [PATH…]` | Emit `create`, `overwrite`, `repair`, `blocked`, or `unchanged` and a spelling per TSV row. Additional `?` rows list undeclared neighbors. A nonzero ignored count describes the full scan. |
 | `diff [PATH…]` | Emit pending and blocked rows as TSV when redirected. Terminal output counts changes and samples up to six paths. No differences yield empty output. |
 | `diff --patch PATH` | Preview one exact source. A textual preview is bounded to 24 body lines and 76 columns, with limits of 64 KiB and 4096 lines per side and 65,536 comparison cells after common edges are removed. It omits binary, sealed, and over-limit content. |
-| `apply [--no-scripts] [--overwrite] [--list \| --patch] [PATH…]` | Publish files, then run enabled scripts. `--overwrite` requires exact file paths. Terminal output samples up to six completed publications. Redirected default output keeps `created`, `overwritten`, `unchanged`, and `bytes`. `--list` emits `create`, `overwrite`, or `repair` and the source path for each completed publication. `--patch` shows the bounded applied change for one exact file. On failure, any completed publications are reported on stderr. |
+| `apply [--no-scripts] [--overwrite] [--list \| --patch] [PATH…]` | Publish files, then run enabled scripts. `--overwrite` requires exact file paths. Terminal output samples up to six completed publications. Redirected default output keeps `created`, `overwritten`, `unchanged`, and `bytes` (integer, or `redacted` after private publication). `--list` emits `create`, `overwrite`, or `repair` and the source path for each completed publication. `--patch` shows the bounded applied change for one exact file. On failure, any completed publications are reported on stderr. |
 | `add [--encrypt] PATH…` | Adopt existing targets into new sources. |
 | `edit [PATH…]` | Invoke the executable named by `EDITOR` without parsing shell arguments. The default path is `tuckin.toml`. Explicit seal modes are defined above. |
 | `absorb [PATH…]` | Collect target changes into sources. Explicit seal modes are defined above. |
@@ -145,5 +210,5 @@ With no paths, `status`, `diff`, `apply`, and `absorb` select the entire admitte
 | `E-A1` / `E-A4` | Spelling, translation, or anchor shape |
 | `E-I1` / `E-T1` | Conflicting placement or required regular position |
 | `E-R1` / `E-PA1` | Source form or rendering, or a patch that cannot be located or applied |
-| `E-AB1` | Target bytes with no valid source representation |
+| `E-AB1` | Irreversible target text, conflicting shared candidates, or insufficient baseline evidence |
 | `E-E1` / `E-P1` | Seal or identity failure, or a missing platform capability |

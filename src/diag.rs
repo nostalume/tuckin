@@ -142,6 +142,10 @@ pub enum Error {
     Diag(Diag),
     Report(Vec<Diag>),
     Bare(String),
+    Cleanup {
+        cause: Box<Error>,
+        cleanup: Box<Error>,
+    },
     ApplyStopped {
         cause: Box<Error>,
         files_written: usize,
@@ -158,6 +162,7 @@ pub enum Error {
 
 #[derive(Debug)]
 pub enum RepositoryWrite {
+    Rekey,
     Add,
     Absorb,
 }
@@ -169,6 +174,20 @@ pub enum ApplyPhase {
 }
 
 impl Error {
+    pub(crate) fn at_source(mut self, source: &str, line: usize, column: usize) -> Self {
+        if let Self::Diag(diag) = &mut self {
+            if diag.code == Code::R1 {
+                diag.fields.current =
+                    format!("line {line}, column {column}: {}", diag.fields.current);
+            } else if diag.code == Code::E1 {
+                diag.fields
+                    .why
+                    .push_str(&format!("; needed by {source} at line {line}, column {column}"));
+            }
+        }
+        self
+    }
+
     pub fn bare(text: impl Into<String>) -> Self {
         Error::Bare(text.into())
     }
@@ -208,6 +227,10 @@ impl Error {
                 }
             }
             Error::Bare(line) => eprintln!("{line}"),
+            Error::Cleanup { cause, cleanup } => {
+                cause.report();
+                cleanup.report();
+            }
             Error::ApplyStopped { cause, files_written, phase, details } => {
                 cause.report();
                 match phase {
@@ -223,6 +246,9 @@ impl Error {
             Error::RepositoryWriteStopped { cause, operation, written, spell } => {
                 cause.report();
                 let (command, retry) = match operation {
+                    RepositoryWrite::Rekey => {
+                        ("rekey", "keep both identities and retry the remaining definitions")
+                    }
                     RepositoryWrite::Add => (
                         "add",
                         "retry with the still-untracked paths and the same encryption choice",

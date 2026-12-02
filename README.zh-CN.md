@@ -4,6 +4,8 @@
 
 用一个仓库管理多台机器的 dotfiles。你可以部署整份配置，也可以只接管应用配置里的几行，并把敏感值加密后放进仓库。
 
+本教程描述当前源码树。要使用下文的准确行为，请[构建此检出版本](#build)；安装链接标明的是已打包的发行版本。
+
 [安装](#install) · [部署第一个文件](#first) · [跨平台路径](#repository) · [标签](#templates) · [补丁](#patch) · [密封](#seals) · [脚本](#scripts)
 
 <a id="install"></a>
@@ -130,7 +132,7 @@ paths = ["home/@config/zed/**"]
 
 <a id="seals"></a>
 
-## 把密文存入仓库
+## 保存与共享秘密
 
 在 `~/.tuckin-demo-token` 创建另一个测试文件，写入 `demo-value` 这样的假令牌。以下命令在练习仓库运行。
 
@@ -138,15 +140,75 @@ paths = ["home/@config/zed/**"]
 tuckin init --key
 tuckin add --encrypt home/.tuckin-demo-token
 tuckin diff --patch home/.tuckin-demo-token
+tuckin apply --no-scripts home/.tuckin-demo-token
 ```
 
-仓库里现在用 `seal` 块保存密文。Tuckin 会创建或复用本地私钥，也可以把对应的公钥写进 `tuckin.toml`。把私钥和备份留在仓库外。要交互式修改密封文件，用 `EDITOR` 指定可信且会等待文件关闭的编辑器，再运行 `tuckin edit home/.tuckin-demo-token`。Windows 上需要 Tuckin 0.1.2 或更新版本，临时目录须位于本机 NTFS 卷。若令牌只是配置里的一个字段，可以给补丁命名，再用 `tuckin edit PATH --seal=NAME`。换机器时可查阅[身份路径与恢复](docs/spec.zh-CN.md#seals)。
+仓库里现在用 `seal` 块保存密文。Add 负责收录，apply 也会保护部署副本的访问权限。Tuckin 创建或复用本地私有身份，首次设置时把公钥收件人写入 `tuckin.toml`。私钥及其备份留在仓库外，无需外部加密程序。可以用顶层 `identity_file = "~/.config/age/keys.txt"` 显式指定位置。收件人是公钥，可以提交到 Git。
+
+要编辑整文件秘密，用 `EDITOR` 指定可信且会等待文件关闭的编辑器，运行 `tuckin edit home/.tuckin-demo-token`。Tuckin 使用私有临时目录，Windows 上须位于本机 NTFS。无需编辑器的一行输入可用 `tuckin edit home/.tuckin-demo-token --seal`。
+
+### 一份密码，两个消费者
+
+将共享密码放在一个定义中，把 `webdav_password` 加入练习仓库已有的 `[data]` 表；没有该表时按下面创建：
+
+```toml
+[data]
+webdav_password = { seal = "" }
+```
+
+在 `~/.tuckin-demo-client.toml` 创建测试目标，内容为 `theme = "light"`。在仓库内创建 `home/.tuckin-demo-client.toml`，写入以下补丁。密码行缺失时插在主题前，之后再运行则更新该行。
+
+```handlebars
+{{#patch "line" name="auth" prefix="password =" insert_before="theme ="}} {{quote webdav_password}}{{/patch}}
+```
+
+再创建源文件 `home/.tuckin-demo-password`，只放一个引用：
+
+```handlebars
+{{webdav_password}}
+```
+
+现在只填一次密码。在隐藏输入提示中输入 `demo-value` 这样的假值。
+
+```text
+tuckin edit home/.tuckin-demo-client.toml --seal=auth
+tuckin diff
+tuckin apply --no-scripts home/.tuckin-demo-client.toml home/.tuckin-demo-password
+```
+
+编辑回执指向 `tuckin.toml` 的 `data.webdav_password`：`auth` 选中补丁，再沿引用找到定义。TOML 目标获得 `password = "demo-value"`，主题保留；第二个目标获得原始值。`quote` 负责 JSON/TOML 字符串需要的引号和转义。源里的换行仍是字面内容，因此第二份源若带末尾换行，目标也会带上。两个目标都按私有文件发布，预览隐藏内容。
+
+共享用户名也用相同方式，可以是普通字符串或另一个加密定义。备份仓库自己的独立加密密码使用不同的数据键。共享由显式引用建立，不按密码文本相等推断。
+
+### 收回本机修改
+
+把测试客户端目标里的密码行改成 `password = "new-demo-value"`，然后运行：
+
+```text
+tuckin absorb home/.tuckin-demo-client.toml
+tuckin diff
+tuckin apply --no-scripts home/.tuckin-demo-password
+```
+
+Absorb 更新加密定义并保留补丁引用。另一个目标要等 apply 才改变；重复 absorb 不会用那份未修改的旧副本覆盖新值。若两个消费者分别改成不同密码，absorb 在写源之前停止。可用 `tuckin absorb home/.tuckin-demo-client.toml --seal=auth` 显式选择可信副本，再部署其他消费者。没有部署记录时，也可这样选择，或直接编辑定义：
+
+```text
+tuckin edit tuckin.toml --seal=webdav_password
+```
+
+### 换钥或恢复值
+
+`tuckin edit --rekey` 保持明文，为工作树中的全部原生密文重新加密，包括被忽略的来源和未激活数据层。正常轮换保留旧身份，先加密给新旧两个收件人，再切换新身份并仅加密给新收件人。退役旧钥前，按[两阶段轮换流程](docs/spec.zh-CN.md#rotation)完成操作。
+
+若旧身份已丢失但仍有可信部署副本，配置新收件人后运行 `tuckin absorb home/.tuckin-demo-client.toml --seal=auth --rekey`。它以当前目标为新值，不打开旧密文。`absorb --rekey` 也可恢复多份选中目标，但同一定义的输入必须一致；没有可读副本的秘密无法恢复。[规范](docs/spec.zh-CN.md#seals)定义了选择范围、空值与失败效果。
 
 <a id="scripts"></a>
 
 ## 部署后运行初始化
 
 在信任的仓库中，可以把初始化脚本放到 `scripts/`，例如用 PowerShell 7 运行的 `scripts/gate-10-setup.ps1`。`tuckin apply` 先写文件，再运行初始化脚本。以 `gate-` 开头的脚本成功后可在后续部署中复用结果。只想部署文件时，运行 `tuckin apply --no-scripts`。
+
+部署前先安装脚本的运行时：`.ps1` 需要 `pwsh`（PowerShell 7），`.sh` 需要 `sh`，`.py` 需要 Python 3，`.lua` 需要 Lua。必需运行时缺失会在写文件前停止操作。完整选择规则见[解释器派发](docs/spec.zh-CN.md#scripts)。
 
 <a id="cli"></a>
 <a id="deployment"></a>

@@ -1,5 +1,6 @@
 //! The local record of managed bytes last confirmed by deployment or collection.
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -123,7 +124,7 @@ impl State {
     }
 
     pub(crate) fn file(&self, position: &Path) -> File<'_> {
-        File { name: position_name(position), state: self }
+        File { name: position_name(position), state: self, previous: OnceCell::new() }
     }
 }
 
@@ -176,11 +177,12 @@ fn read_key(dir: &Path) -> Result<Option<Fingerprint>, Error> {
 pub(crate) struct File<'a> {
     name: String,
     state: &'a State,
+    previous: OnceCell<Record>,
 }
 
 impl File<'_> {
-    pub(crate) fn record(&self) -> Record {
-        self.read_record().unwrap_or_default()
+    pub(crate) fn record(&self) -> &Record {
+        self.previous.get_or_init(|| self.read_record().unwrap_or_default())
     }
 
     fn read_record(&self) -> Option<Record> {
@@ -192,6 +194,10 @@ impl File<'_> {
 
     pub(crate) fn fingerprint(&self, slot: &Fingerprint, bytes: &[u8]) -> Option<Fingerprint> {
         Some(self.mac(b"range", &[slot, bytes])?.finalize().into_bytes().into())
+    }
+
+    pub(crate) fn matches(&self, slot: &Fingerprint, bytes: &[u8]) -> Option<bool> {
+        self.fingerprint(slot, bytes).and_then(|tag| self.record().matches(slot, &tag))
     }
 
     fn mac(&self, domain: &[u8], fields: &[&[u8]]) -> Option<Hmac<Sha256>> {

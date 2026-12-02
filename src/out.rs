@@ -35,7 +35,10 @@ impl Written {
     pub fn summary(&self) -> String {
         format!(
             "created\t{}\noverwritten\t{}\nunchanged\t{}\nbytes\t{}\n",
-            self.created, self.overwritten, self.unchanged, self.bytes
+            self.created,
+            self.overwritten,
+            self.unchanged,
+            if self.private { "redacted".to_owned() } else { self.bytes.to_string() }
         )
     }
 }

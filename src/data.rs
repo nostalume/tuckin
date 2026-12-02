@@ -5,9 +5,8 @@
 //! always in place; a tag with no layer is simply absent, because one configuration is shared
 //! across machines and the layers of the others are expected to be there.
 //!
-//! The shape is checked here, at the one place where the plane is built: a flat map of scalars.
-//! An array, a subtable that is not a layer, a nested layer or a date would either escape that
-//! shape or be unreachable from a template, so each is `E-G1`.
+//! One definition is a scalar or a seal. Layer selection preserves its original address;
+//! arrays, arbitrary nested tables and dates have no representation and produce `E-G1`.
 //!
 //! `tuckin.tags` declares the active tags for this working tree. One tag per line, `#` starts a
 //! comment, and a missing file is an empty set.
@@ -22,71 +21,145 @@ use crate::diag::{Code, Diag};
 
 pub(crate) const TAGS: &str = "tuckin.tags";
 
-/// The merged plane. Values are scalars only; `split` proves that before this exists.
+/// A definition's address survives layer selection; a byte span belongs only to its snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Address {
+    pub(crate) layer: Option<String>,
+    pub(crate) key: String,
+}
+
+impl Address {
+    pub(crate) fn label(&self) -> String {
+        match &self.layer {
+            Some(layer) => format!("data.\"@{layer}\".{}", self.key),
+            None => format!("data.{}", self.key),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Stored {
+    Plain(toml::Value),
+    Sealed(Vec<u8>),
+}
+
+/// All declarations, with an effective name index into the original definitions.
 #[derive(Debug)]
 pub struct Data {
-    values: BTreeMap<String, toml::Value>,
+    definitions: BTreeMap<Address, Stored>,
+    effective: BTreeMap<String, Address>,
 }
 
 impl Data {
-    /// Merges the layers in the one fixed order: default, platform, then the tags in the order
-    /// the machine listed them. A tag listed twice applies once, at its first position.
     pub fn load(data: Option<&toml::Table>, tags: &[String]) -> Result<Data, Diag> {
-        let (defaults, layers) = split(data)?;
-        let mut values = defaults;
-
-        let platform = std::env::consts::OS;
-        if let Some(layer) = layers.get(platform) {
-            overlay(&mut values, layer);
+        let mut definitions = BTreeMap::new();
+        if let Some(table) = data {
+            for (key, value) in table {
+                if key.starts_with('@') {
+                    let layer = layer_name(key)?.to_owned();
+                    let table = value.as_table().ok_or_else(|| scalar_layer(key))?;
+                    for (key, value) in table {
+                        let address = Address { layer: Some(layer.clone()), key: key.clone() };
+                        definitions.insert(address.clone(), stored(&address, value)?);
+                    }
+                } else {
+                    let address = Address { layer: None, key: key.clone() };
+                    definitions.insert(address.clone(), stored(&address, value)?);
+                }
+            }
         }
-        let mut seen: HashSet<&str> = HashSet::from([platform]);
-        for tag in tags {
-            if !seen.insert(tag) {
+        let mut effective = BTreeMap::new();
+        let mut seen = HashSet::new();
+        let layers = std::iter::once(None)
+            .chain(std::iter::once(Some(std::env::consts::OS)))
+            .chain(tags.iter().map(|tag| Some(tag.as_str())));
+        for layer in layers {
+            if !seen.insert(layer) {
                 continue;
             }
-            if let Some(layer) = layers.get(tag.as_str()) {
-                overlay(&mut values, layer);
+            for address in definitions.keys().filter(|address| address.layer.as_deref() == layer) {
+                effective.insert(address.key.clone(), address.clone());
             }
         }
-        Ok(Data { values })
+        Ok(Self { definitions, effective })
     }
 
-    pub fn values(&self) -> &BTreeMap<String, toml::Value> {
-        &self.values
+    pub(crate) fn resolve(&self, key: &str) -> Option<(&Address, &Stored)> {
+        let address = self.effective.get(key)?;
+        Some((address, &self.definitions[address]))
+    }
+
+    pub(crate) fn definitions(&self) -> impl Iterator<Item = (&Address, &Stored)> {
+        self.definitions.iter()
+    }
+
+    pub(crate) fn get(&self, address: &Address) -> Option<&Stored> {
+        self.definitions.get(address)
+    }
+
+    pub(crate) fn address(&self, name: &str) -> Result<Address, Diag> {
+        let address = if let Some((layer, key)) =
+            name.strip_prefix('@').and_then(|name| name.rsplit_once('/'))
+        {
+            Address { layer: Some(layer.to_owned()), key: key.to_owned() }
+        } else {
+            self.effective
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| Address { layer: None, key: name.to_owned() })
+        };
+        if address.key.is_empty()
+            || address.layer.as_deref() == Some("")
+            || (address.layer.is_none() && address.key.starts_with('@'))
+        {
+            return Err(shape(
+                name.to_owned(),
+                "a data key, or @layer/key",
+                "the selection does not name one definition",
+                "a layer is a collection, not a writable value",
+                "select a data key, for example --seal=@work/password",
+            ));
+        }
+        Ok(address)
+    }
+
+    #[cfg(test)]
+    fn values(&self) -> BTreeMap<String, toml::Value> {
+        self.effective
+            .iter()
+            .filter_map(|(key, address)| match &self.definitions[address] {
+                Stored::Plain(value) => Some((key.clone(), value.clone())),
+                Stored::Sealed(_) => None,
+            })
+            .collect()
     }
 }
 
-fn overlay(values: &mut BTreeMap<String, toml::Value>, layer: &BTreeMap<String, toml::Value>) {
-    values.extend(layer.iter().map(|(key, value)| (key.clone(), value.clone())));
-}
-
-/// `[data]` split into its default values and its layers. Every key starting with `@` must be a
-/// table of scalars and every other key must be a scalar; anything else is `E-G1`.
-type Layers = BTreeMap<String, BTreeMap<String, toml::Value>>;
-
-fn split(table: Option<&toml::Table>) -> Result<(BTreeMap<String, toml::Value>, Layers), Diag> {
-    let mut defaults = BTreeMap::new();
-    let mut layers = Layers::new();
-    let Some(table) = table else {
-        return Ok((defaults, layers));
-    };
-    for (key, value) in table {
-        match value {
-            toml::Value::Table(inner) => {
-                let tag = layer_name(key)?;
-                layers.insert(tag.to_string(), scalars(tag, inner)?);
-            }
-            toml::Value::Array(_) => return Err(array(key)),
-            toml::Value::Datetime(_) => return Err(datetime(key)),
-            _ => {
-                if key.starts_with('@') {
-                    return Err(scalar_layer(key));
+fn stored(address: &Address, value: &toml::Value) -> Result<Stored, Diag> {
+    match value {
+        toml::Value::String(_)
+        | toml::Value::Integer(_)
+        | toml::Value::Float(_)
+        | toml::Value::Boolean(_) => Ok(Stored::Plain(value.clone())),
+        toml::Value::Array(_) => Err(array(&address.key)),
+        toml::Value::Datetime(_) => Err(datetime(&address.key)),
+        toml::Value::Table(table) => {
+            if table.len() == 1 {
+                if let Some(text) = table.get("seal").and_then(toml::Value::as_str) {
+                    if let Some(bytes) = crate::seal::decode_body(text.as_bytes()) {
+                        return Ok(Stored::Sealed(bytes));
+                    }
                 }
-                defaults.insert(key.clone(), value.clone());
             }
+            Err(shape(
+                address.label(),
+                "a scalar or { seal = \"canonical Base64\" }",
+                "an invalid data definition",
+                "data is one level deep; a table without `@` can only declare a seal",
+                "use a scalar, one seal, or a table of values named @<tag>",
+            ))
         }
     }
-    Ok((defaults, layers))
 }
 
 fn layer_name(key: &str) -> Result<&str, Diag> {
@@ -139,31 +212,6 @@ fn scalar_layer(key: &str) -> Diag {
         "a name starting with `@` is a layer, not a variable; no template can read it",
         "make it a table, or rename the variable without `@`",
     )
-}
-
-/// The inside of one layer: scalars, one level, no nested table.
-fn scalars(tag: &str, inner: &toml::Table) -> Result<BTreeMap<String, toml::Value>, Diag> {
-    let mut layer = BTreeMap::new();
-    for (key, value) in inner {
-        match value {
-            toml::Value::String(_)
-            | toml::Value::Integer(_)
-            | toml::Value::Float(_)
-            | toml::Value::Boolean(_) => {
-                layer.insert(key.clone(), value.clone());
-            }
-            _ => {
-                return Err(shape(
-                    format!("data.\"@{tag}\".{key}"),
-                    "a scalar value",
-                    format!("\"{key}\" is not a string, an integer, a float or a boolean"),
-                    "a layer is one level deep and holds values, not structure",
-                    "flatten it, or give the nested map its own tag",
-                ));
-            }
-        }
-    }
-    Ok(layer)
 }
 
 fn shape(
@@ -380,10 +428,12 @@ mod tests {
     #[test]
     fn the_plane_is_what_the_template_context_sees() {
         let data = load("[data]\nshell = \"sh\"\n", &[]);
-        let renderer = crate::content::Renderer::new(data.values()).expect("the plane serialises");
+        let renderer = crate::content::Renderer::new(data, crate::seal::Vault::from_environment());
         match renderer.render("home/x", b"{{shell}}").expect("a defined key") {
             crate::content::Rendered::Whole(bytes) => assert_eq!(bytes, b"sh"),
-            crate::content::Rendered::Sealed(_) | crate::content::Rendered::Patch(_) => {
+            crate::content::Rendered::Private(_)
+            | crate::content::Rendered::Sealed(_)
+            | crate::content::Rendered::Patch(_) => {
                 panic!("no block in this source")
             }
         }

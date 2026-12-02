@@ -24,6 +24,7 @@ use pulith::local::{FileAdmission, LocalError, LocalPath};
 use age::armor::ArmoredReader;
 use age::secrecy::{ExposeSecret, SecretString};
 use age::{DecryptError, Decryptor, Encryptor, Identity, IdentityFile, NoCallbacks, Recipient};
+use base64::{Engine, engine::general_purpose::STANDARD};
 
 use crate::config::IdentityPath;
 use crate::diag::{Code, Diag, Error};
@@ -252,16 +253,17 @@ fn environment_passphrase() -> Option<SecretString> {
 ///
 /// The identity is read and parsed on first use. A missing key affects only the entries
 /// that need it.
+#[derive(Clone)]
 pub struct Vault {
     path: Option<PathBuf>,
     passphrase: Option<SecretString>,
-    identities: OnceCell<Result<Identities, Failure>>,
+    identities: std::rc::Rc<OnceCell<Result<Identities, Failure>>>,
 }
 
 type Identities = Vec<Box<dyn Identity + Send + Sync>>;
 
 /// A nonempty set of public recipients declared by the repository.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Recipients(Vec<age::x25519::Recipient>);
 
 impl Recipients {
@@ -344,7 +346,7 @@ impl Vault {
 
     /// A vault pinned to one identity file, with the passphrase already in hand.
     pub(crate) fn at(path: Option<PathBuf>, passphrase: Option<SecretString>) -> Self {
-        Self { path, passphrase, identities: OnceCell::new() }
+        Self { path, passphrase, identities: std::rc::Rc::new(OnceCell::new()) }
     }
 
     /// The public output describes the existing identity or one successfully published here.
@@ -492,75 +494,15 @@ pub(crate) fn private_unavailable(subject: &str, current: String, fix: &str) -> 
         .fix(fix)
 }
 
-const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 /// The body's encoding: standard alphabet, `=` padding, one line, no whitespace.
 pub fn encode_body(bytes: &[u8]) -> String {
-    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let third = u32::from(*chunk.get(1).unwrap_or(&0));
-        let fourth = u32::from(*chunk.get(2).unwrap_or(&0));
-        let bits = (u32::from(chunk[0]) << 16) | (third << 8) | fourth;
-        text.push(ALPHABET[(bits >> 18) as usize & 63] as char);
-        text.push(ALPHABET[(bits >> 12) as usize & 63] as char);
-        text.push(if chunk.len() > 1 { ALPHABET[(bits >> 6) as usize & 63] as char } else { '=' });
-        text.push(if chunk.len() > 2 { ALPHABET[bits as usize & 63] as char } else { '=' });
-    }
-    text
+    STANDARD.encode(bytes)
 }
 
 /// Strict decoding: a body is a single line, so whitespace is a failure rather than something to
 /// skip. Non-canonical trailing bits are refused too, so one plaintext has exactly one body.
 pub fn decode_body(text: &[u8]) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(4) {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(text.len() / 4 * 3);
-    let mut rest = text;
-    while !rest.is_empty() {
-        let (chunk, tail) = rest.split_at(4);
-        let pad = match (chunk[2], chunk[3]) {
-            (b'=', b'=') => 2,
-            (_, b'=') => 1,
-            _ => 0,
-        };
-        if pad > 0 && !tail.is_empty() {
-            return None;
-        }
-        let digits = [
-            sextet(chunk[0])?,
-            sextet(chunk[1])?,
-            if pad < 2 { sextet(chunk[2])? } else { 0 },
-            if pad < 1 { sextet(chunk[3])? } else { 0 },
-        ];
-        if pad == 2 && digits[1] & 0x0f != 0 {
-            return None;
-        }
-        if pad == 1 && digits[2] & 0x03 != 0 {
-            return None;
-        }
-        let bits = (digits[0] << 18) | (digits[1] << 12) | (digits[2] << 6) | digits[3];
-        bytes.push((bits >> 16) as u8);
-        if pad < 2 {
-            bytes.push((bits >> 8) as u8);
-        }
-        if pad < 1 {
-            bytes.push(bits as u8);
-        }
-        rest = tail;
-    }
-    Some(bytes)
-}
-
-fn sextet(byte: u8) -> Option<u32> {
-    match byte {
-        b'A'..=b'Z' => Some(u32::from(byte - b'A')),
-        b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
-        b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
+    STANDARD.decode(text).ok()
 }
 
 #[cfg(test)]
@@ -610,6 +552,11 @@ mod tests {
             &b"Zg"[..],
             &b"Z==="[..],
             &b"Zh=="[..],
+            &b"Zm9="[..],
+            &b"Zg==AAAA"[..],
+            &b"_w=="[..],
+            &b"Zm9v\r\n"[..],
+            &b"Zm9v\0"[..],
         ] {
             assert_eq!(decode_body(text), None, "{text:?}");
         }

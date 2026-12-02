@@ -27,6 +27,8 @@ use crate::diag::{Code, Diag, Error};
 use crate::files::{open_regular, read_opened};
 use crate::scan::{self, Repo};
 
+mod probe;
+
 /// One script: its spelling, interpreter, and the bytes produced by the plan.
 ///
 /// The path is not stored: it is `root` plus the spelling, and a second field would be a second
@@ -70,10 +72,10 @@ impl Script {
         let mut source = open_regular(&root.join(&spell), &spell, "script")?
             .ok_or_else(|| Error::bare(format!("{spell}: script no longer exists")))?;
         let bytes = read_opened(&mut source, &spell, "script")?;
-        let Rendered::Whole(product) = renderer.render(&spell, &bytes)? else {
+        let Rendered::Whole(product) = renderer.render_public(&spell, &bytes)? else {
             return Err(Diag::new(Code::R1, &spell)
                 .missing("an entire script or text template")
-                .current("the script declares a patch or seal")
+                .current("the script declares a patch or uses private content")
                 .why("scripts run without a patch target or a private plaintext stage")
                 .fix("use a whole text template, or read private inputs at execution time")
                 .into());
@@ -202,7 +204,7 @@ fn executable(name: &str) -> impl Iterator<Item = PathBuf> {
 }
 
 fn reports_version(path: &Path, prefix: &str) -> bool {
-    Command::new(path).arg("--version").output().is_ok_and(|output| {
+    probe::output(Command::new(path).arg("--version")).is_ok_and(|output| {
         output.status.success()
             && [output.stdout, output.stderr]
                 .iter()
@@ -275,7 +277,7 @@ fn regular_program(path: &Path) -> bool {
 fn registered_python() -> Option<PathBuf> {
     // Both the Python install manager and the legacy launcher list local installations with -0p.
     let launcher = executable("py").chain(executable("pymanager")).next()?;
-    let output = Command::new(launcher).arg("-0p").output().ok()?;
+    let output = probe::output(Command::new(launcher).arg("-0p")).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -352,7 +354,7 @@ impl Repo {
     /// script name that cannot work. Hanging the table off the repository snapshot keeps the
     /// gating set and the root it was compiled from together, with no second snapshot in sight.
     pub fn scripts(&self) -> Result<Vec<Script>, Error> {
-        self.scripts_using(&self.renderer()?)
+        self.scripts_using(&self.renderer(&self.vault())?)
     }
 
     pub(crate) fn scripts_using(&self, renderer: &Renderer) -> Result<Vec<Script>, Error> {

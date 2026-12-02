@@ -252,16 +252,18 @@ fn rewrite(
     vault: &Vault,
     recipients: Option<&Recipients>,
 ) -> Result<(), Error> {
-    let temp = PlainTemp::new(name, root)?;
     let plain = expansion.plaintext(vault, name)?;
-    temp.write(name, &expansion.wire(source, &plain))?;
-    #[cfg(windows)]
-    let editor_path = windows::editor_path(&temp.path);
-    #[cfg(unix)]
-    let editor_path = &temp.path;
-    run(editor, editor_path.as_ref(), root, name)?;
-    let edited = temp.read(name)?;
-    temp.close(name)?;
+    let temp = PlainTemp::new(name, root)?;
+    let edited = (|| {
+        temp.write(name, &expansion.wire(source, &plain))?;
+        #[cfg(windows)]
+        let editor_path = windows::editor_path(&temp.path);
+        #[cfg(unix)]
+        let editor_path = &temp.path;
+        run(editor, editor_path.as_ref(), root, name)?;
+        temp.read(name)
+    })();
+    let edited = temp.close(name, edited)?;
     let bytes = expansion.collapse(name, source, &edited, &plain, recipients)?;
     editable(root, name)?;
     replace(name, &root.join(name), &bytes, DigestValue::sha256(source))
@@ -343,14 +345,11 @@ impl PlainTemp {
             use std::fs;
             use std::os::unix::fs::PermissionsExt;
 
-            let session = tempfile::Builder::new()
+            tempfile::Builder::new()
                 .prefix(".tuckin-edit-")
                 .permissions(fs::Permissions::from_mode(0o700))
                 .tempdir_in(&base)
-                .map_err(|error| session_error(name, error))?;
-            fs::set_permissions(session.path(), fs::Permissions::from_mode(0o700))
-                .map_err(|error| session_error(name, error))?;
-            session
+                .map_err(|error| session_error(name, error))?
         };
         #[cfg(windows)]
         let session = {
@@ -374,7 +373,18 @@ impl PlainTemp {
             Session::create(dir).map_err(|error| session_error(name, error))?
         };
         let path = session.path().join(name.rsplit('/').next().unwrap_or("plaintext"));
-        Ok(Self { path, session })
+        let temp = Self { path, session };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(error) = std::fs::set_permissions(
+                temp.session.path(),
+                std::fs::Permissions::from_mode(0o700),
+            ) {
+                return temp.close(name, Err(session_error(name, error)));
+            }
+        }
+        Ok(temp)
     }
 
     fn write(&self, name: &str, bytes: &[u8]) -> Result<(), Error> {
@@ -390,11 +400,20 @@ impl PlainTemp {
         read_regular(&self.path, name, "temporary plaintext")
     }
 
-    fn close(self, name: &str) -> Result<(), Error> {
+    fn close<T>(self, name: &str, result: Result<T, Error>) -> Result<T, Error> {
         let path = self.session.path().display().to_string();
-        self.session.close().map_err(|error| {
-            Error::bare(format!("{name}: cannot remove private editor session {path}: {error}"))
-        })
+        let cleanup = self.session.close().map_err(|error| {
+            Error::bare(format!(
+                "{name}: cannot remove private editor session {path}: {error}; close programs using it, then remove it"
+            ))
+        });
+        match (result, cleanup) {
+            (result, Ok(())) => result,
+            (Ok(_), Err(error)) => Err(error),
+            (Err(cause), Err(cleanup)) => {
+                Err(Error::Cleanup { cause: Box::new(cause), cleanup: Box::new(cleanup) })
+            }
+        }
     }
 }
 
@@ -448,6 +467,39 @@ fn editable(root: &Path, name: &str) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_edit_removes_its_private_session_and_preserves_the_error() {
+        let root = tempfile::tempdir().unwrap();
+        let temp = PlainTemp::new("home/secret", root.path()).unwrap();
+        let path = temp.session.path().to_path_buf();
+        temp.write("home/secret", b"private draft").unwrap();
+        let error = temp.close::<()>("home/secret", Err(Error::bare("editor failed"))).unwrap_err();
+        assert!(matches!(error, Error::Bare(ref text) if text == "editor failed"));
+        assert!(!path.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_edit_error_and_a_cleanup_error_are_both_retained() {
+        use std::fs::OpenOptions;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let temp = PlainTemp::new("home/secret", root.path()).unwrap();
+        temp.write("home/secret", b"private draft").unwrap();
+        let path = temp.session.path().to_path_buf();
+        let file = OpenOptions::new().read(true).share_mode(0).open(&temp.path).unwrap();
+        let error = temp.close::<()>("home/secret", Err(Error::bare("editor failed"))).unwrap_err();
+        let Error::Cleanup { cause, cleanup } = error else { panic!("{error:?}") };
+        assert!(matches!(*cause, Error::Bare(ref text) if text == "editor failed"));
+        assert!(
+            matches!(*cleanup, Error::Bare(ref text) if text.contains(&path.display().to_string()))
+        );
+        assert!(path.exists());
+        drop(file);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 
     #[test]
     fn the_wire_format_round_trips_plain_backslashes_and_tags() {

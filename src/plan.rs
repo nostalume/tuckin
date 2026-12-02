@@ -2,7 +2,6 @@
 //!
 //! One verdict determines what to report and which publication condition to use.
 
-use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
@@ -72,7 +71,7 @@ pub(crate) enum Action {
 
 /// The candidate bytes serve both publication and preview. Only admitted actions carry a
 /// publication condition, and a sealed candidate is always redacted in the preview.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Item {
     pub spell: String,
     pub target: String,
@@ -83,6 +82,18 @@ pub struct Item {
     pub(crate) position: PathBuf,
     pub(crate) record: Option<Record>,
     pub(crate) before: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for Item {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Item")
+            .field("spell", &self.spell)
+            .field("target", &self.target)
+            .field("form", &self.form)
+            .field("sealed", &self.sealed)
+            .field("verdict", &self.verdict())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Item {
@@ -122,7 +133,7 @@ impl Repo {
         let state = State::observe(&self.root);
         let (plan, _) = self.selected_plan_with(
             &[],
-            &self.renderer()?,
+            &self.renderer(vault)?,
             vault,
             &identity,
             PlanOptions::observe(&state),
@@ -130,9 +141,9 @@ impl Repo {
         Ok(plan)
     }
 
-    pub(crate) fn renderer(&self) -> Result<content::Renderer, Error> {
+    pub(crate) fn renderer(&self, vault: &Vault) -> Result<content::Renderer, Error> {
         let data = Data::load(self.data.as_ref(), &self.tags)?;
-        content::Renderer::new(data.values())
+        Ok(content::Renderer::new(data, vault.clone()))
     }
 
     fn build_plan(
@@ -194,7 +205,7 @@ impl Repo {
         let state = State::observe(&self.root);
         let (plan, _) = self.selected_plan_with(
             selectors,
-            &self.renderer()?,
+            &self.renderer(&vault)?,
             &vault,
             &identity,
             PlanOptions::observe(&state),
@@ -239,7 +250,7 @@ impl Repo {
         let options = PlanOptions { preview: true, ..PlanOptions::observe(&state) };
         let (mut items, _) = self.selected_plan_with(
             &[path.to_owned()],
-            &self.renderer()?,
+            &self.renderer(vault)?,
             vault,
             identity,
             options,
@@ -270,12 +281,15 @@ fn judge(
     }
 
     let rendered = match rendered {
+        Rendered::Private(inner) => *inner,
+        other => other,
+    };
+    let rendered = match rendered {
         Rendered::Sealed(site) => Rendered::Whole(open_site(&entry.spell, &site, vault)?),
         other => other,
     };
     let mut ranges = Comparison {
         file: options.state.file(position),
-        previous: OnceCell::new(),
         next: options.confirm.then(Record::default),
         blocked: None,
         overwrite: options.overwrite,
@@ -287,7 +301,7 @@ fn judge(
                 ranges.compare(None, None, &bytes);
                 (Action::Create, bytes, None)
             }
-            Rendered::Sealed(_) => unreachable!("opened above"),
+            Rendered::Sealed(_) | Rendered::Private(_) => unreachable!("opened above"),
             Rendered::Patch(blocks) => {
                 return Err(patch::missing_target(&entry.spell, &entry.target, &blocks).into());
             }
@@ -299,7 +313,7 @@ fn judge(
                     ranges.compare(None, Some(&current), &bytes);
                     bytes
                 }
-                Rendered::Sealed(_) => unreachable!("opened above"),
+                Rendered::Sealed(_) | Rendered::Private(_) => unreachable!("opened above"),
                 Rendered::Patch(blocks) => patch::patched_bytes(
                     &entry.spell,
                     &blocks,
@@ -343,7 +357,6 @@ fn judge(
 
 struct Comparison<'a> {
     file: state::File<'a>,
-    previous: OnceCell<Record>,
     next: Option<Record>,
     blocked: Option<Blocker>,
     overwrite: bool,
@@ -362,7 +375,7 @@ impl Comparison<'_> {
             record.insert(slot, value);
         }
         if let Some(current) = replacement.filter(|_| check) {
-            let previous = self.previous.get_or_init(|| self.file.record());
+            let previous = self.file.record();
             let known = self
                 .file
                 .fingerprint(&slot, current)
@@ -906,6 +919,23 @@ mod tests {
     fn a_plain_entry_is_not_sealed() {
         let f = fixture();
         assert!(!plan_of(&f)[0].sealed);
+    }
+
+    #[test]
+    fn private_debug_output_omits_contents_fingerprints_and_lengths() {
+        let f = fixture();
+        let mut item = plan_of(&f).remove(0);
+        let basis = DigestValue::sha256(b"private debug contents");
+        let fingerprint = basis.as_str().to_owned();
+        item.sealed = true;
+        item.action = Action::Replace { basis, repair: false };
+        item.expected = b"private debug contents".to_vec();
+        let text = format!("{item:?}");
+        assert!(text.contains("verdict: Overwrite"));
+        assert!(!text.contains("expected") && !text.contains(&fingerprint));
+        let written = crate::commit::Written { bytes: 12345, private: true, ..Default::default() };
+        assert!(format!("{written:?}").contains("redacted"));
+        assert!(!format!("{written:?}").contains("12345"));
     }
 
     #[cfg(unix)]

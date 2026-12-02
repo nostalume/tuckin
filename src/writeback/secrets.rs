@@ -66,10 +66,14 @@ pub(crate) fn change_seals(
     }
     let source = read_source(root, path)?;
     let layout = content::source_layout(path, &source)?;
+    let patch = match &layout {
+        SourceLayout::Patch(blocks) => Some(selected_patch(path, blocks, name.as_deref())?),
+        _ => None,
+    };
     let selected = match &layout {
         SourceLayout::Template(Some(binding)) if name.is_none() => Some((binding, None)),
-        SourceLayout::Patch(blocks) => {
-            let patch = selected_patch(path, blocks, name.as_deref())?;
+        SourceLayout::Patch(_) => {
+            let patch = patch.expect("the selected patch");
             patch.capture.binding().map(|binding| (binding, Some(patch.block.index)))
         }
         _ => None,
@@ -92,8 +96,8 @@ pub(crate) fn change_seals(
                 "{path}: use --seal without a name for a whole-file seal"
             )));
         }
-        SourceLayout::Patch(blocks) => {
-            let patch = selected_patch(path, blocks, name.as_deref())?;
+        SourceLayout::Patch(_) => {
+            let patch = patch.expect("the selected patch");
             if !matches!(patch.capture, content::Capture::Local) {
                 return Err(content::collection_error(
                     path,

@@ -3,11 +3,11 @@
 //! This is the only place where a repository file's bytes can become different bytes without
 //! reading the target. Three decisions shape it:
 //!
-//! - The form is read from the syntax tree, never from the file name (§1.5). A file that is not
+//! - The form is read from the syntax tree, never from the file name. A file that is not
 //!   valid UTF-8, or that does not contain `{{`, has no tree and is copied byte for byte.
-//! - The vocabulary is closed by tag kind and by name (§4.2). The AST can witness the kind and
+//! - The vocabulary is closed by tag kind and by name. The AST can witness the kind and
 //!   the name, but not `~` or a repeated hash key, so one bounded text scan covers those two.
-//! - Rendering happens once, before any target is read (§4.10). A patch body is rendered on its
+//! - Rendering happens once, before any target is read. A patch body is rendered on its
 //!   own; the text outside blocks is never rendered and must hold no tag but a comment.
 
 use std::ops::Range;
@@ -21,7 +21,7 @@ use crate::lexical;
 use crate::patch::{Boundaries, Selector};
 use crate::seal;
 
-/// The two forms of §1.5. Only a `patch` block pushes a file into patch form.
+/// The two source forms. Only a `patch` block pushes a file into patch form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Form {
     Whole,
@@ -149,12 +149,9 @@ fn has_expressions(template: &Template) -> bool {
     template.elements.iter().any(|element| !matches!(element, TemplateElement::RawString(_)))
 }
 
-/// A source can be parsed as a template when it is UTF-8 and contains a tag delimiter. valid UTF-8 and at least one `{{`. Anything else has no tree.
+/// Valid UTF-8 with a tag delimiter has a tree; everything else is copied as bytes.
 fn parsable(source: &[u8]) -> Option<&str> {
-    if !source.windows(2).any(|pair| pair == b"{{") {
-        return None;
-    }
-    std::str::from_utf8(source).ok()
+    std::str::from_utf8(source).ok().filter(|text| text.contains("{{"))
 }
 
 fn form(template: &Template) -> Form {
@@ -182,7 +179,7 @@ fn is_seal_element(element: &TemplateElement) -> bool {
     matches!(element, TemplateElement::HelperBlock(block) if is_seal(block))
 }
 
-/// §4.2 for a whole file: expressions and comments are rendered, blocks are not.
+/// A whole file: expressions and comments are rendered, blocks are not.
 fn check_whole(spell: &str, template: &Template) -> Result<(), Error> {
     check_nodes(spell, &template.elements, template)
 }
@@ -203,7 +200,7 @@ enum WholeShape {
     Seal(SealSite),
 }
 
-/// §4.6 for the top level of a patch file: text, comments, and `patch` blocks; nothing else,
+/// The top level of a patch file: text, comments, and `patch` blocks; nothing else,
 /// because text outside blocks is not rendered and is not allowed to hold a node.
 fn check_patch_form<'a>(spell: &str, template: &'a Template) -> Result<Vec<BlockSpec<'a>>, Error> {
     let mut specs = Vec::new();
@@ -763,7 +760,7 @@ pub(crate) fn literal_source(spell: &str, mut target: Vec<u8>) -> Result<Vec<u8>
     Ok(target)
 }
 
-/// §4.2's reverse encoding for a text hole. The grammar consumes `\{{{{` as one escape, so
+/// Reverse encoding for a text hole. The grammar consumes `\{{{{` as one escape, so
 /// an opening brace run is written in groups of four, then two or three, then any single brace.
 ///
 /// The one target byte sequence with no source spelling is a backslash immediately before `{{`:

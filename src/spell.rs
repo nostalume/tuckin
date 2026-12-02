@@ -11,7 +11,7 @@
 //! inside the constructor of the aggregate they belong to.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::config::RawKey;
@@ -563,6 +563,7 @@ fn bad_spell(spell: &str, what: &str) -> Diag {
 /// input as a usage error — the command line did not name anything.
 pub fn canon(inputs: &[String]) -> Result<Vec<String>, Error> {
     let mut out: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
     for raw in inputs {
         let mut s = raw.as_str().slash();
         while let Some(rest) = s.strip_prefix("./") {
@@ -578,7 +579,7 @@ pub fn canon(inputs: &[String]) -> Result<Vec<String>, Error> {
                 return Err(Error::bare(format!("{raw}: `..` is not resolved")));
             }
         }
-        if !out.contains(&s) {
+        if seen.insert(s.clone()) {
             out.push(s);
         }
     }

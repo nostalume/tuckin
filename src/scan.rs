@@ -225,10 +225,15 @@ impl Repo {
     /// Selects admitted entries by whole path segments, in repository order.
     pub(crate) fn select_entries(&self, selectors: &[String]) -> Result<Vec<&Entry>, Error> {
         let selectors = spell::canon(selectors)?;
+        self.selected_entries(&selectors)
+    }
+
+    /// Selects canonical spellings; command entry points own normalization.
+    pub(crate) fn selected_entries(&self, selectors: &[String]) -> Result<Vec<&Entry>, Error> {
         if selectors.is_empty() {
             return Ok(self.entries.iter().collect());
         }
-        for selector in &selectors {
+        for selector in selectors {
             if !self.entries.iter().any(|entry| spell::matches_selector(&entry.spell, selector)) {
                 return Err(Error::bare(format!("{selector}: no entry matches this selector")));
             }

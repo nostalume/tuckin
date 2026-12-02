@@ -226,7 +226,7 @@ impl Repo {
 
     pub(crate) fn exact_entries(&self, selectors: &[String]) -> Result<Vec<&Entry>, Error> {
         let canonical = spell::canon(selectors)?;
-        let entries = self.select_entries(selectors)?;
+        let entries = self.selected_entries(&canonical)?;
         if canonical.iter().any(|path| !entries.iter().any(|entry| &entry.spell == path)) {
             return Err(Error::bare("this option requires exact repository files"));
         }
@@ -468,7 +468,7 @@ fn open_block<'a>(
     vault.unseal(&block.body).map(Payload::Opened).map_err(|failure| failure.diag(spell, ordinal))
 }
 
-/// `E-E1` for a seal whose body is still the empty placeholder (§4.11). The fix is the command
+/// `E-E1` for a seal whose body is still the empty placeholder. The fix is the command
 /// that fills it, spelled so it can be pasted as it stands.
 fn unfilled_seal(spell: &str, seal: usize) -> Diag {
     Diag::new(Code::E1, spell)
@@ -478,7 +478,7 @@ fn unfilled_seal(spell: &str, seal: usize) -> Diag {
         .fix(format!("run `tuckin edit {spell} --seal` and select the body"))
 }
 
-/// §5.4: a sealed target requires owner-only publication at its destination.
+/// A sealed target requires owner-only publication at its destination.
 pub(crate) fn private_target_unavailable(spell: &str, target: &str) -> Diag {
     let remedy = if cfg!(windows) {
         "deploy to local NTFS, or exclude this entry with a [[ignore]] rule"
@@ -739,7 +739,7 @@ mod tests {
         assert_eq!(diag.code(), Code::Pa1);
         let text = diag.to_string();
         assert!(text.contains("does not exist"), "{text}");
-        // §4.11: the block index and its parameter values are part of the diagnostic, even when
+        // The block index and its parameter values are part of the diagnostic, even when
         // the missing thing is the whole target file.
         assert!(text.contains("an existing file to patch"), "{text}");
         assert!(!f.target.path().join("a.txt").exists(), "planning wrote nothing");
@@ -776,7 +776,7 @@ mod tests {
     }
 
     /// The two phases walk different trees, but the report must still read as one pass over the
-    /// repository: a late template error cannot overtake an early patch failure (spec §7.5).
+    /// repository: a late template error cannot overtake an early patch failure.
     #[test]
     fn a_late_render_failure_does_not_overtake_an_early_patch_failure() {
         let f = fixture_with(

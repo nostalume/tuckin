@@ -4,7 +4,7 @@
 
 Keep one dotfiles repository for all your machines. Tuckin can deploy a file you own, change a few lines in a file an application maintains, and keep secrets encrypted in the repository.
 
-This guide describes this source tree. For the exact behavior below, use a [build of this checkout](#build); the installation links identify packaged release versions.
+The examples below use Tuckin 0.1.3.
 
 [Install](#install) · [Your first file](#first) · [Paths](#repository) · [Tags](#templates) · [Patches](#patch) · [Secrets](#seals) · [Scripts](#scripts)
 
@@ -12,7 +12,7 @@ This guide describes this source tree. For the exact behavior below, use a [buil
 
 ## Install
 
-Release archives cover Windows x64, Linux x64, and Apple Silicon macOS. [Download v0.1.2](https://github.com/nostalume/tuckin/releases/tag/v0.1.2) · [Build from source](#build)
+Release archives cover Windows x64, Linux x64, and Apple Silicon macOS. [Download v0.1.3](https://github.com/nostalume/tuckin/releases/tag/v0.1.3) · [Build from source](#build)
 
 **Scoop on Windows**
 
@@ -43,16 +43,16 @@ nix --extra-experimental-features 'nix-command flakes' profile add 'github:nosta
 
 **Install script**
 
-Run the command for your platform from the directory containing the script. Each script verifies the release archive and installs into `~/.local/bin` by default. [Released PowerShell script](https://github.com/nostalume/tuckin/releases/download/v0.1.2/install.ps1) · [Released shell script](https://github.com/nostalume/tuckin/releases/download/v0.1.2/install.sh)
+Run the command for your platform from the directory containing the script. Each script verifies the release archive and installs into `~/.local/bin` by default. [Released PowerShell script](https://github.com/nostalume/tuckin/releases/download/v0.1.3/install.ps1) · [Released shell script](https://github.com/nostalume/tuckin/releases/download/v0.1.3/install.sh)
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 v0.1.2
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 v0.1.3
 ```
 
 The PowerShell script adds the default directory to your user PATH. Reopen your terminal and run `tuckin --version`. To check the installed executable directly, run `& "$HOME\.local\bin\tuckin.exe" --version`.
 
 ```sh
-sh install.sh v0.1.2
+sh install.sh v0.1.3
 export PATH="$HOME/.local/bin:$PATH"
 tuckin --version
 ```

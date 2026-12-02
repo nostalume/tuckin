@@ -4,7 +4,7 @@
 
 用一个仓库管理多台机器的 dotfiles。你可以部署整份配置，也可以只接管应用配置里的几行，并把敏感值加密后放进仓库。
 
-本教程描述当前源码树。要使用下文的准确行为，请[构建此检出版本](#build)；安装链接标明的是已打包的发行版本。
+以下示例适用于 Tuckin 0.1.3。
 
 [安装](#install) · [部署第一个文件](#first) · [跨平台路径](#repository) · [标签](#templates) · [补丁](#patch) · [密封](#seals) · [脚本](#scripts)
 
@@ -12,7 +12,7 @@
 
 ## 安装
 
-发行包支持 Windows x64、Linux x64 和 Apple Silicon macOS。[下载 v0.1.2](https://github.com/nostalume/tuckin/releases/tag/v0.1.2) · [从源码构建](#build)
+发行包支持 Windows x64、Linux x64 和 Apple Silicon macOS。[下载 v0.1.3](https://github.com/nostalume/tuckin/releases/tag/v0.1.3) · [从源码构建](#build)
 
 **Windows 上的 Scoop**
 
@@ -43,16 +43,16 @@ nix --extra-experimental-features 'nix-command flakes' profile add 'github:nosta
 
 **安装脚本**
 
-在脚本所在目录运行对应平台的命令。脚本会校验发行包，默认将程序安装到 `~/.local/bin`。[发行版 PowerShell 脚本](https://github.com/nostalume/tuckin/releases/download/v0.1.2/install.ps1) · [发行版 shell 脚本](https://github.com/nostalume/tuckin/releases/download/v0.1.2/install.sh)
+在脚本所在目录运行对应平台的命令。脚本会校验发行包，默认将程序安装到 `~/.local/bin`。[发行版 PowerShell 脚本](https://github.com/nostalume/tuckin/releases/download/v0.1.3/install.ps1) · [发行版 shell 脚本](https://github.com/nostalume/tuckin/releases/download/v0.1.3/install.sh)
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 v0.1.2
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 v0.1.3
 ```
 
 PowerShell 脚本会把默认安装目录加入用户 PATH。重新打开终端后运行 `tuckin --version`。也可用 `& "$HOME\.local\bin\tuckin.exe" --version` 直接确认。
 
 ```sh
-sh install.sh v0.1.2
+sh install.sh v0.1.3
 export PATH="$HOME/.local/bin:$PATH"
 tuckin --version
 ```

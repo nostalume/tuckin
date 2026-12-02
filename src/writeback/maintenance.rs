@@ -1,8 +1,10 @@
 //! Ciphertext maintenance follows definitions, independently of deployment selection.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::{IsTerminal, Read};
 use std::path::Path;
+
+use pulith::local::LocalEntryKind;
 
 use crate::config::{CONFIG, Config};
 use crate::content::{self, Binding, Renderer, SourceLayout};
@@ -170,37 +172,13 @@ pub(super) fn rekey(root: &Path, selectors: &[String], input: SealInput) -> Resu
         if all && !mapped && !matches!(layout, SourceLayout::Sealed(..)) {
             continue;
         }
-        let mut edits = BTreeMap::new();
-        match layout {
-            SourceLayout::Sealed(site, span) => {
-                if !site.body.is_empty() {
-                    edits.insert(span.start, (span, site));
-                } else {
-                    unfilled += 1;
-                }
+        let mut edits = Vec::new();
+        for (site, span) in layout.into_seals() {
+            if site.body.is_empty() {
+                unfilled += 1;
+            } else {
+                edits.push((site, span));
             }
-            SourceLayout::Patch(blocks) => {
-                for block in blocks {
-                    if let Some(seal) = block.block.seal {
-                        if !block.block.body.is_empty() {
-                            edits.insert(
-                                block.span.start,
-                                (
-                                    block.span,
-                                    content::SealSite {
-                                        seal,
-                                        container: content::Container::Patch,
-                                        body: block.block.body,
-                                    },
-                                ),
-                            );
-                        } else {
-                            unfilled += 1;
-                        }
-                    }
-                }
-            }
-            _ => {}
         }
         if edits.is_empty() {
             continue;
@@ -208,7 +186,7 @@ pub(super) fn rekey(root: &Path, selectors: &[String], input: SealInput) -> Resu
         let recipients = Recipients::require(config.recipients.as_ref())?;
         let mut result = Vec::with_capacity(source.len());
         let mut cursor = 0;
-        for (_, (span, site)) in edits {
+        for (site, span) in edits {
             let plaintext =
                 renderer.vault.unseal(&site.body).map_err(|e| e.diag(&path, site.seal))?;
             let sealed = recipients.seal(&plaintext).map_err(|e| e.diag(&path, site.seal))?;
@@ -263,11 +241,14 @@ fn inventory(root: &Path) -> Result<Vec<String>, Error> {
                 continue;
             }
             let path = entry.path();
-            let kind = entry.file_type().map_err(|e| Error::bare(e.to_string()))?;
-            if kind.is_dir() {
-                directories.push(path);
-            } else if kind.is_file() {
-                files.push(path.strip_prefix(root).expect("a child").slash());
+            match LocalEntryKind::from_dir_entry(&entry).map_err(|e| {
+                Error::bare(format!("{}: cannot inspect directory entry: {e}", path.display()))
+            })? {
+                LocalEntryKind::Directory => directories.push(path),
+                LocalEntryKind::File => {
+                    files.push(path.strip_prefix(root).expect("a child").slash())
+                }
+                _ => {}
             }
         }
     }

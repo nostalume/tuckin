@@ -16,6 +16,7 @@ mod lexical;
 pub mod out;
 pub mod patch;
 pub mod plan;
+mod process;
 pub mod scan;
 pub mod scripts;
 pub mod seal;
@@ -42,7 +43,7 @@ pub enum Cmd {
     Edit { paths: Vec<String>, seals: Option<SealAction> },
     Diff { paths: Vec<String>, patch: bool },
     Status { paths: Vec<String> },
-    Apply { paths: Vec<String>, no_scripts: bool, overwrite: bool, list: bool, patch: bool },
+    Apply { paths: Vec<String>, no_scripts: bool, overwrite: bool, output: ApplyOutput },
     Absorb { paths: Vec<String>, seals: Option<SealAction> },
 }
 
@@ -60,8 +61,8 @@ pub fn run(cmd: Cmd) -> Result<ExitCode, Error> {
             }
             None => edit::edit(root, &paths),
         }),
-        Cmd::Apply { paths, no_scripts, overwrite, list, patch } => {
-            apply(&paths, no_scripts, overwrite, list, patch)
+        Cmd::Apply { paths, no_scripts, overwrite, output } => {
+            apply(&paths, no_scripts, overwrite, output)
         }
         Cmd::Absorb { paths, seals } => written(|root| match seals {
             Some(action) => {
@@ -122,7 +123,6 @@ fn diff_with(
     let (plan, _) = repo.selected_plan_with(
         selectors,
         &repo.renderer(&vault)?,
-        &vault,
         &identity,
         plan::PlanOptions::observe(&state),
     )?;
@@ -137,8 +137,8 @@ fn diff_patch_at(root: &Path, path: &str) -> Result<(String, bool), Error> {
     Ok((diff_preview::preview(&item), pending))
 }
 
-#[derive(Debug, Clone, Copy)]
-enum ApplyOutput {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyOutput {
     Counts,
     Terminal,
     List,
@@ -161,18 +161,8 @@ fn apply(
     selectors: &[String],
     no_scripts: bool,
     overwrite: bool,
-    list: bool,
-    patch: bool,
+    output: ApplyOutput,
 ) -> Result<ExitCode, Error> {
-    let output = if patch {
-        ApplyOutput::Patch
-    } else if list {
-        ApplyOutput::List
-    } else if io::stdout().is_terminal() {
-        ApplyOutput::Terminal
-    } else {
-        ApplyOutput::Counts
-    };
     print!("{}", apply_with(&repo_root()?, selectors, no_scripts, overwrite, output)?);
     Ok(ExitCode::SUCCESS)
 }
@@ -198,7 +188,7 @@ fn apply_with(
     let mut edit = state::State::edit(&repo.root)?;
     let renderer = repo.renderer(&vault)?;
     let options = plan::PlanOptions { state: edit.observe(), overwrite, preview, confirm: true };
-    let (plan, _) = repo.selected_plan_with(selectors, &renderer, &vault, &identity, options)?;
+    let (plan, _) = repo.selected_plan_with(selectors, &renderer, &identity, options)?;
     if let Some(blocked) = out::blocked(&plan) {
         return Err(blocked);
     }
@@ -256,7 +246,6 @@ pub fn status_at(root: &Path, selectors: &[String]) -> Result<String, Error> {
     let (plan, placements) = repo.selected_plan_with(
         selectors,
         &repo.renderer(&vault)?,
-        &vault,
         &identity,
         plan::PlanOptions::observe(&state),
     )?;

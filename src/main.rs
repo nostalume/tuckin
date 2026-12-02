@@ -7,7 +7,8 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 
-use tuckin::{Cmd, SealAction, run};
+use std::io::IsTerminal;
+use tuckin::{ApplyOutput, Cmd, SealAction, run};
 
 const SELECTOR_HELP: &str = "Repository-relative path or directory prefix";
 
@@ -27,7 +28,7 @@ struct Cli {
 
 #[derive(Args)]
 struct SealArgs {
-    /// Fill a value; NAME selects a patch or a shared data key
+    /// Fill a value; NAME selects a patch, or a data key when editing tuckin.toml
     #[arg(long, value_name = "NAME", require_equals = true, requires = "paths")]
     seal: Option<Option<String>>,
     /// Encrypt selected values again for the configured recipients
@@ -100,8 +101,9 @@ enum CliCmd {
     /// Open repository files for editing
     #[command(
         long_about = concat!(
-            "Open existing repository files with $EDITOR. Set it to one executable name or\n",
-            "path. Omit PATH to open tuckin.toml. Specify exact file paths to edit other files.\n",
+            "Open existing repository files with $EDITOR, for example code --wait or zed --wait.\n",
+            "Quote paths and arguments containing spaces; no shell expansion is performed.\n",
+            "Without seal options, omit PATH to open tuckin.toml, or name exact source files.\n",
             "Sealed sources use a private temporary directory. On Windows it needs local NTFS.\n",
             "Set EDITOR to a program that waits until you close the file.\n",
             "\n",
@@ -119,7 +121,7 @@ enum CliCmd {
         after_long_help = "Examples\n  tuckin edit\n  tuckin edit tuckin.toml --seal=webdav_password\n  tuckin edit --rekey"
     )]
     Edit {
-        /// Repository-relative file path [default: tuckin.toml]
+        /// Exact source file; ordinary edit defaults to tuckin.toml, --rekey to all seals
         #[arg(value_name = "PATH")]
         paths: Vec<String>,
         #[command(flatten)]
@@ -205,6 +207,8 @@ enum CliCmd {
             "collect local changes. Diverging consumers or missing baselines require an\n",
             "explicit input choice. --seal=NAME selects one target binding and writes its\n",
             "actual definition; quote and fixed prefixes are removed before encryption.\n",
+            "NAME is the patch name. Select a source with a target on this machine; use\n",
+            "edit tuckin.toml --seal=KEY to supply a shared definition directly.\n",
             "\n",
             "--rekey collects selected active targets using current recipients, without\n",
             "opening old ciphertext. Inputs for one shared definition must agree. This\n",
@@ -231,7 +235,16 @@ impl From<CliCmd> for Cmd {
             CliCmd::Diff { paths, patch } => Cmd::Diff { paths, patch },
             CliCmd::Status { paths } => Cmd::Status { paths },
             CliCmd::Apply { paths, no_scripts, overwrite, list, patch } => {
-                Cmd::Apply { paths, no_scripts, overwrite, list, patch }
+                let output = if patch {
+                    ApplyOutput::Patch
+                } else if list {
+                    ApplyOutput::List
+                } else if std::io::stdout().is_terminal() {
+                    ApplyOutput::Terminal
+                } else {
+                    ApplyOutput::Counts
+                };
+                Cmd::Apply { paths, no_scripts, overwrite, output }
             }
             CliCmd::Absorb { paths, seals } => Cmd::Absorb { paths, seals: seals.action() },
         }

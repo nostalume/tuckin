@@ -166,6 +166,8 @@
 
 显式 `absorb FILE --seal[=NAME]` 将选定目标作为权威输入，跳过基线歧义，在解析后的定义处加密并保留引用。不带 `--rekey` 时仍需打开已填旧密文；添加该参数允许无需旧身份，用可信输入替换。
 
+`absorb --seal` 必须选择本机具有目标的源消费者；`NAME` 是补丁名。直接输入共享定义使用 `edit tuckin.toml --seal=KEY`，不从配置文件寻找目标。
+
 <a id="scripts"></a>
 
 ## 脚本执行
@@ -199,7 +201,7 @@
 | `diff --patch PATH` | 预览一个精确源文件。正文最多 24 行、每行 76 列。每侧输入最多 64 KiB 和 4096 行，去除相同首尾后最多比较 65,536 个单元。二进制、密文及超限内容省略正文。 |
 | `apply [--no-scripts] [--overwrite] [--list \| --patch] [PATH…]` | 发布文件，再运行启用的脚本。`--overwrite` 要求精确文件路径。终端显示最多六个已发布路径。重定向的默认输出保留 `created`、`overwritten`、`unchanged` 和 `bytes`（整数，私密发布后为 `redacted`）。`--list` 对每个实际发布项输出 `create`、`overwrite` 或 `repair` 及源路径。`--patch` 显示一个精确文件实际写入的短片段。失败时，已完成的发布回执写到标准错误。 |
 | `add [--encrypt] PATH…` | 将已有目标采纳为新源。 |
-| `edit [PATH…]` | 启动 `EDITOR` 所指的可执行程序，不解析 shell 参数。默认路径为 `tuckin.toml`。显式密封操作见上文。 |
+| `edit [PATH…]` | 将 `EDITOR` 解析为程序及参数，直接追加文件路径，不将变量作为 shell 命令求值。Windows 使用原生命令行引号规则，POSIX 使用 shell 风格的词法分词；已有完整可执行路径保留原义，即使含空格。普通编辑省略路径时打开 `tuckin.toml`；单独 `--rekey` 省略路径时覆盖全部密文库存。显式密封操作见上文。 |
 | `absorb [PATH…]` | 从目标收集变化到源。显式密封操作见上文。 |
 
 `status`、`diff`、`apply` 和 `absorb` 在省略路径时选择全部入选条目。结果写入标准输出，诊断写入标准错误。成功返回 0，成功的 `diff` 有差异（包括受阻项）时返回 1，用法或操作失败返回 2。带编号的诊断包含对象及 `missing`、`current`、`why`、`fix` 字段。部分用法或 I/O 错误只提供无编号的消息。

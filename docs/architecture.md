@@ -49,6 +49,8 @@ flowchart TD
 
 A `Binding` describes one effective key, optional fixed text, and raw or quoted encoding. Resolving that key reaches the original data address. Its render/capture pair is deliberately partial: canonical quoted text round-trips, alternate spellings do not. `Capture::Local`, `Shared` and `Generated` give write-back the source's actual capability instead of a separate writable flag. The parser and byte locators remain shared between forward planning and reverse collection.
 
+`SourceLayout` carries the validated source shape, writable spans and capture capabilities; local seal positions derive from it. A known equal plaintext baseline retains ciphertext; no baseline requests fresh encryption. Source opening and target recovery determine their own baseline authority. Planning uses the renderer's vault, and conditional source publication shares one pending-write owner.
+
 [Vault and recipients](../src/seal.rs) separate opening existing ciphertext from choosing public keys for new ciphertext. Cloned vaults share one lazy identity result within a command. The renderer caches each opened shared definition by address. Unreferenced seals do not open; caches die with the command. Local seals retain their own source positions and use the same cryptographic mechanism.
 
 [The planner](../src/plan.rs) combines source results, resolved positions and opened targets. An `Item` carries candidate bytes, verdict, privacy and a publication condition. A line locator owns its suffix; a between locator owns its interval. All patch edits locate on the same target snapshot and must preserve their locators and converge on the candidate. The full observed file digest guards replacement, even when only one range is owned or overwrite was explicit.

@@ -145,6 +145,8 @@ tuckin apply --no-scripts home/.tuckin-demo-token
 
 仓库里现在用 `seal` 块保存密文。Add 负责收录，apply 也会保护部署副本的访问权限。Tuckin 创建或复用本地私有身份，首次设置时把公钥收件人写入 `tuckin.toml`。私钥及其备份留在仓库外，无需外部加密程序。可以用顶层 `identity_file = "~/.config/age/keys.txt"` 显式指定位置。收件人是公钥，可以提交到 Git。
 
+例如在 PowerShell 中设置 `$env:EDITOR = 'code --wait'`，或在 POSIX shell 中设置 `export EDITOR='zed --wait'`。可执行路径含空格时，先给路径加引号，再追加参数。
+
 要编辑整文件秘密，用 `EDITOR` 指定可信且会等待文件关闭的编辑器，运行 `tuckin edit home/.tuckin-demo-token`。Tuckin 使用私有临时目录，Windows 上须位于本机 NTFS。无需编辑器的一行输入可用 `tuckin edit home/.tuckin-demo-token --seal`。
 
 ### 一份密码，两个消费者
@@ -217,7 +219,7 @@ tuckin edit tuckin.toml --seal=webdav_password
 
 如果 `apply` 提示会覆盖已有改动，先用 `tuckin diff --patch home/.gitconfig` 看差异。想保留本机改动，可以对支持回收的源运行 `tuckin absorb home/.gitconfig`。确定采用仓库版本时，运行 `tuckin apply --overwrite home/.gitconfig`。普通 `apply` 只列出少量已写入的路径。需要完整清单时加 `--list`，想看本次实际写入的单文件片段时加 `--patch home/.gitconfig`。
 
-用 `tuckin --help` 找命令，用 `tuckin apply --help` 查具体用法。`status` 列出计划，`diff` 查看待改项，`apply` 执行部署。`add` 将已有文件收进仓库，`edit` 用 `EDITOR` 指定的程序打开源，`absorb` 将受支持的目标改动收回源。
+用 `tuckin --help` 找命令，用 `tuckin apply --help` 查具体用法。`status` 列出计划，`diff` 查看待改项，`apply` 执行部署。`add` 将已有文件收进仓库，`edit` 用 `EDITOR` 指定的程序与参数打开源，`absorb` 将受支持的目标改动收回源。
 
 [行为规范](docs/spec.zh-CN.md) · [架构](docs/architecture.zh-CN.md)
 

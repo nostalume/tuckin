@@ -145,6 +145,8 @@ tuckin apply --no-scripts home/.tuckin-demo-token
 
 The repository now has a `seal` block in place of the token. Add records the file; apply also protects its deployed copy. Tuckin creates or reuses a local private identity and, on first setup, puts its public recipient in `tuckin.toml`. Keep the private identity and its backup outside the repository. No external encryption program is needed. You can set top-level `identity_file = "~/.config/age/keys.txt"` to make the location explicit. Recipients are public; they can stay in Git.
 
+For example, set `$env:EDITOR = 'code --wait'` in PowerShell or `export EDITOR='zed --wait'` in a POSIX shell. Quote executable paths containing spaces before adding options.
+
 To edit this whole-file secret, set `EDITOR` to a trusted editor that waits for the file to close and run `tuckin edit home/.tuckin-demo-token`. Tuckin uses a private temporary directory; on Windows it must be on local NTFS. For one-line input without an editor, use `tuckin edit home/.tuckin-demo-token --seal`.
 
 ### One password, two consumers
@@ -217,7 +219,7 @@ Install the script's runtime before applying: `.ps1` needs `pwsh` (PowerShell 7)
 
 When `apply` stops for an existing change, inspect it with `tuckin diff --patch home/.gitconfig`. To keep the local edits, run `tuckin absorb home/.gitconfig` if the source can represent them. To choose the repository copy, run `tuckin apply --overwrite home/.gitconfig`. A normal `apply` lists a few completed changes. Add `--list` to capture every changed path or `--patch home/.gitconfig` to show the actual change for that one file.
 
-Use `tuckin --help` to find commands and `tuckin apply --help` for an individual command. `status` lists planned actions, `diff` shows what needs to change, and `apply` deploys it. Use `add` to adopt an existing file, `edit` to open a source with the executable named by `EDITOR`, and `absorb` to collect supported target changes back into a source.
+Use `tuckin --help` to find commands and `tuckin apply --help` for an individual command. `status` lists planned actions, `diff` shows what needs to change, and `apply` deploys it. Use `add` to adopt an existing file, `edit` to open a source with the program and arguments in `EDITOR`, and `absorb` to collect supported target changes back into a source.
 
 [Behavior specification](docs/spec.md) · [Architecture](docs/architecture.md)
 

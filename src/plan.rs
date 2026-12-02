@@ -125,16 +125,15 @@ impl<'a> PlanOptions<'a> {
 impl Repo {
     /// Plans every admitted entry in source order.
     pub fn plan(&self) -> Result<Vec<Item>, Error> {
-        self.plan_with(&self.vault())
+        self.selected_plan(&[])
     }
 
-    fn plan_with(&self, vault: &Vault) -> Result<Vec<Item>, Error> {
+    fn plan_with(&self, selectors: &[String], vault: &Vault) -> Result<Vec<Item>, Error> {
         let identity = vault.check_location(&self.root)?;
         let state = State::observe(&self.root);
         let (plan, _) = self.selected_plan_with(
-            &[],
+            selectors,
             &self.renderer(vault)?,
-            vault,
             &identity,
             PlanOptions::observe(&state),
         )?;
@@ -151,7 +150,6 @@ impl Repo {
         entries: &[&Entry],
         placements: &Placements<'_>,
         renderer: &content::Renderer,
-        vault: &Vault,
         options: PlanOptions<'_>,
     ) -> Result<Vec<Item>, Error> {
         let mut found: Vec<_> = entries.iter().map(|_| Vec::new()).collect();
@@ -159,7 +157,13 @@ impl Repo {
         let mut items = Vec::with_capacity(entries.len());
         for ((entry, rendered), diags) in entries.iter().zip(rendered).zip(&mut found) {
             let Some(rendered) = rendered else { continue };
-            match judge(entry, &placements[entry.spell.as_str()], rendered, vault, options) {
+            match judge(
+                entry,
+                &placements[entry.spell.as_str()],
+                rendered,
+                &renderer.vault,
+                options,
+            ) {
                 Ok(item) => items.push(item),
                 Err(error) => diags.extend(error.into_diags()?),
             }
@@ -200,24 +204,13 @@ impl Repo {
 
     /// Applies the selectors before evaluating content.
     pub fn selected_plan(&self, selectors: &[String]) -> Result<Vec<Item>, Error> {
-        let vault = self.vault();
-        let identity = vault.check_location(&self.root)?;
-        let state = State::observe(&self.root);
-        let (plan, _) = self.selected_plan_with(
-            selectors,
-            &self.renderer(&vault)?,
-            &vault,
-            &identity,
-            PlanOptions::observe(&state),
-        )?;
-        Ok(plan)
+        self.plan_with(selectors, &self.vault())
     }
 
     pub(crate) fn selected_plan_with(
         &self,
         selectors: &[String],
         renderer: &content::Renderer,
-        vault: &Vault,
         identity: &IdentityLocation,
         options: PlanOptions<'_>,
     ) -> Result<(Vec<Item>, Placements<'_>), Error> {
@@ -227,7 +220,7 @@ impl Repo {
             self.select_entries(selectors)?
         };
         let placements = self.placements([], identity)?;
-        let plan = self.build_plan(&entries, &placements, renderer, vault, options)?;
+        let plan = self.build_plan(&entries, &placements, renderer, options)?;
         Ok((plan, placements))
     }
 
@@ -248,13 +241,8 @@ impl Repo {
     ) -> Result<Item, Error> {
         let state = State::observe(&self.root);
         let options = PlanOptions { preview: true, ..PlanOptions::observe(&state) };
-        let (mut items, _) = self.selected_plan_with(
-            &[path.to_owned()],
-            &self.renderer(vault)?,
-            vault,
-            identity,
-            options,
-        )?;
+        let (mut items, _) =
+            self.selected_plan_with(&[path.to_owned()], &self.renderer(vault)?, identity, options)?;
         Ok(items.pop().expect("one selected entry was evaluated"))
     }
 }
@@ -500,7 +488,7 @@ pub(crate) fn private_target_unavailable(spell: &str, target: &str) -> Diag {
     seal::private_unavailable(
         spell,
         format!("{target} cannot provide owner-only publication"),
-        remedy,
+        &format!("{remedy} in tuckin.toml:\n{}", crate::config::ignore_example(spell, None, false)),
     )
 }
 
@@ -857,7 +845,7 @@ mod tests {
 
     #[cfg(unix)]
     fn plan_with_vault(f: &Fixture, vault: &Vault) -> Vec<Item> {
-        Repo::scan(f.repo.path()).unwrap().plan_with(vault).unwrap()
+        Repo::scan(f.repo.path()).unwrap().plan_with(&[], vault).unwrap()
     }
 
     #[cfg(unix)]
@@ -943,7 +931,7 @@ mod tests {
     fn an_unfilled_seal_is_e1_and_names_the_edit_command() {
         let f = fixture_with("", &[("home/a.txt", "{{#seal}}{{/seal}}")]);
         let (_identity, vault, _) = sealed_vault();
-        let err = Repo::scan(f.repo.path()).unwrap().plan_with(&vault).unwrap_err();
+        let err = Repo::scan(f.repo.path()).unwrap().plan_with(&[], &vault).unwrap_err();
         let Error::Diag(diag) = &err else { panic!("one refusal, got {err:?}") };
         assert_eq!(diag.code(), Code::E1);
         let text = diag.to_string();
@@ -959,7 +947,7 @@ mod tests {
         let f = fixture_with("", &[("home/a.txt", &whole_seal(&body))]);
         let absent = TempDir::new().unwrap();
         let missing = Vault::at(Some(absent.path().join("keys.txt")), None);
-        let err = Repo::scan(f.repo.path()).unwrap().plan_with(&missing).unwrap_err();
+        let err = Repo::scan(f.repo.path()).unwrap().plan_with(&[], &missing).unwrap_err();
         let Error::Diag(diag) = &err else { panic!("one refusal, got {err:?}") };
         assert_eq!(diag.code(), Code::E1);
         assert!(diag.to_string().contains("no identity file at"));

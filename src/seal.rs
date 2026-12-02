@@ -494,6 +494,23 @@ pub(crate) fn private_unavailable(subject: &str, current: String, fix: &str) -> 
         .fix(fix)
 }
 
+/// A known equal plaintext needs no replacement; no baseline requests fresh encryption.
+pub(crate) fn changed_body(
+    spell: &str,
+    seal: usize,
+    current: Option<&[u8]>,
+    value: &[u8],
+    recipients: Option<&Recipients>,
+) -> Result<Option<String>, Error> {
+    if current == Some(value) {
+        return Ok(None);
+    }
+    Recipients::require(recipients)?
+        .seal(value)
+        .map(Some)
+        .map_err(|failure| failure.diag(spell, seal).into())
+}
+
 /// The body's encoding: standard alphabet, `=` padding, one line, no whitespace.
 pub fn encode_body(bytes: &[u8]) -> String {
     STANDARD.encode(bytes)

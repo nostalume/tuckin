@@ -15,21 +15,19 @@
 //! opened as text for repair.
 
 use std::env;
+use std::ffi::OsString;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use pulith::hash::DigestValue;
 use pulith::local::{FileAdmission, LocalObservation, LocalPath};
 
 use crate::config::{CONFIG, Config};
-use crate::content::{self, Outline, SealSite, SourceLayout};
+use crate::content::{self, SealSite, SourceLayout};
 use crate::diag::Error;
 use crate::files::read_regular;
 use crate::scan::{is_git_metadata, is_metadata, read_source, repository_entry, repository_kind};
-#[cfg(windows)]
-use crate::seal;
-use crate::seal::{Recipients, Vault};
+use crate::seal::{self, Recipients, Vault};
 
 #[cfg(windows)]
 mod windows;
@@ -93,9 +91,37 @@ fn selected(root: &Path, selectors: &[String]) -> Result<Vec<String>, Error> {
     Ok(names)
 }
 
-/// `$EDITOR` is a single program name. Arguments in the variable would be a second command
-/// language; a wrapper script says the same thing without one.
-fn editor() -> Result<String, Error> {
+struct Editor {
+    program: OsString,
+    args: Vec<OsString>,
+}
+
+impl Editor {
+    fn parse(text: &str) -> Result<Self, Error> {
+        if Path::new(text).is_file() {
+            return Ok(Self { program: text.into(), args: Vec::new() });
+        }
+        #[cfg(windows)]
+        let words = windows::editor_args(text).map_err(|error| {
+            Error::bare(format!(
+                "edit: cannot parse EDITOR: {error}; quote the executable path and its arguments"
+            ))
+        })?;
+        #[cfg(unix)]
+        let words: Vec<OsString> = shlex::split(text)
+            .ok_or_else(|| Error::bare("edit: invalid EDITOR quoting; close quotes around the executable path and arguments"))?
+            .into_iter().map(OsString::from).collect();
+        let mut words = words.into_iter();
+        let program = words
+            .next()
+            .filter(|word| !word.is_empty())
+            .ok_or_else(|| Error::bare("edit: EDITOR needs a program, for example code --wait"))?;
+        Ok(Self { program, args: words.collect() })
+    }
+}
+
+/// Parse an executable and its arguments without evaluating a shell command.
+fn editor() -> Result<Editor, Error> {
     let editor = env::var(EDITOR_VARIABLE)
         .map_err(|_| Error::bare("edit: $EDITOR is not set"))?
         .trim()
@@ -103,7 +129,7 @@ fn editor() -> Result<String, Error> {
     if editor.is_empty() {
         return Err(Error::bare("edit: $EDITOR is empty"));
     }
-    Ok(editor)
+    Editor::parse(&editor)
 }
 
 /// What a sealed source needs in order to survive an editor round trip: where its bodies are,
@@ -118,29 +144,9 @@ fn expansion(name: &str, source: &[u8]) -> Result<Option<Expansion>, Error> {
     if name == CONFIG {
         return Ok(None);
     }
-    let (bodies, whole) = match content::source_layout(name, source) {
-        Ok(SourceLayout::Sealed(site, span)) => (vec![(site, span)], true),
-        Ok(SourceLayout::Patch(blocks)) => (
-            blocks
-                .into_iter()
-                .filter_map(|patch| {
-                    let block = patch.block;
-                    block.seal.map(|seal| {
-                        (
-                            SealSite {
-                                seal,
-                                container: content::Container::Patch,
-                                body: block.body,
-                            },
-                            patch.span,
-                        )
-                    })
-                })
-                .collect(),
-            false,
-        ),
-        _ => return Ok(None),
-    };
+    let Ok(layout) = content::source_layout(name, source) else { return Ok(None) };
+    let whole = matches!(&layout, SourceLayout::Sealed(..));
+    let bodies = layout.into_seals();
     Ok((!bodies.is_empty()).then_some(Expansion { bodies, whole }))
 }
 
@@ -196,13 +202,16 @@ impl Expansion {
             out.extend_from_slice(&edited[cursor..span.start]);
             cursor = span.end;
             let body = decode_wire(&edited[span.clone()]);
-            if body == plain[index] {
-                out.extend_from_slice(&source[self.bodies[index].1.clone()]);
-            } else {
-                let sealed = Recipients::require(recipients)?.seal(&body).map_err(|failure| {
-                    Error::from(failure.diag(name, self.bodies[index].0.seal))
-                })?;
+            if let Some(sealed) = seal::changed_body(
+                name,
+                self.bodies[index].0.seal,
+                Some(&plain[index]),
+                &body,
+                recipients,
+            )? {
                 out.extend_from_slice(sealed.as_bytes());
+            } else {
+                out.extend_from_slice(&source[self.bodies[index].1.clone()]);
             }
         }
         out.extend_from_slice(tail(
@@ -219,14 +228,12 @@ impl Expansion {
     /// The collapsed bytes must still be the same kind of source: one whole-file seal, or the same
     /// number of patch seals. Anything else means the editor changed the container, and writing it
     /// would put a source in the repository that no later command can read as the entry it was.
-    /// A broken outline answers `false` rather than its own diagnostic: the source is not the one
+    /// A broken layout answers `false` rather than its own diagnostic: the source is not the one
     /// this run was handed, and `E-R1` belongs to the repository file, not to the temporary copy.
     fn keeps_shape(&self, name: &str, bytes: &[u8]) -> bool {
-        match content::outline(name, bytes) {
-            Ok(Outline::Whole(_)) => self.whole && self.bodies.len() == 1,
-            Ok(Outline::Patch(sites)) => !self.whole && sites.len() == self.bodies.len(),
-            _ => false,
-        }
+        let Ok(layout) = content::source_layout(name, bytes) else { return false };
+        matches!(&layout, SourceLayout::Sealed(..)) == self.whole
+            && layout.into_seals().len() == self.bodies.len()
     }
 }
 
@@ -245,7 +252,7 @@ fn tail<'a>(source: &'a [u8], last: Option<&std::ops::Range<usize>>, edited: &'a
 /// editor has exited and every changed body has been re-sealed.
 fn rewrite(
     root: &Path,
-    editor: &str,
+    editor: &Editor,
     name: &str,
     source: &[u8],
     expansion: Expansion,
@@ -265,8 +272,7 @@ fn rewrite(
     })();
     let edited = temp.close(name, edited)?;
     let bytes = expansion.collapse(name, source, &edited, &plain, recipients)?;
-    editable(root, name)?;
-    replace(name, &root.join(name), &bytes, DigestValue::sha256(source))
+    crate::writeback::Pending::recaptured(name, bytes, source).publish(root)
 }
 
 /// The temporary file's wire format: `\` doubles, and a literal `{{` takes one backslash.
@@ -407,13 +413,7 @@ impl PlainTemp {
                 "{name}: cannot remove private editor session {path}: {error}; close programs using it, then remove it"
             ))
         });
-        match (result, cleanup) {
-            (result, Ok(())) => result,
-            (Ok(_), Err(error)) => Err(error),
-            (Err(cause), Err(cleanup)) => {
-                Err(Error::Cleanup { cause: Box::new(cause), cleanup: Box::new(cleanup) })
-            }
-        }
+        Error::after_cleanup(result, cleanup)
     }
 }
 
@@ -421,25 +421,21 @@ fn session_error(name: &str, error: impl std::fmt::Display) -> Error {
     Error::bare(format!("{name}: cannot prepare the private editor session: {error}"))
 }
 
-fn run(editor: &str, path: &Path, root: &Path, name: &str) -> Result<(), Error> {
-    let status = Command::new(editor)
-        .arg(path)
-        .current_dir(root)
-        .status()
-        .map_err(|error| Error::bare(format!("{name}: cannot start {editor}: {error}")))?;
+fn run(editor: &Editor, path: &Path, root: &Path, name: &str) -> Result<(), Error> {
+    let program = which::which(&editor.program).unwrap_or_else(|_| PathBuf::from(&editor.program));
+    let status =
+        Command::new(program).args(&editor.args).arg(path).current_dir(root).status().map_err(
+            |error| {
+                Error::bare(format!(
+                    "{name}: cannot start {}: {error}",
+                    editor.program.to_string_lossy()
+                ))
+            },
+        )?;
     if !status.success() {
         return Err(Error::bare(format!("{name}: editor exited with {status}")));
     }
     Ok(())
-}
-
-fn replace(name: &str, path: &Path, bytes: &[u8], basis: DigestValue) -> Result<(), Error> {
-    let target = LocalPath::new(path.to_path_buf())
-        .map_err(|error| Error::bare(format!("{name}: {error}")))?;
-    target
-        .publish_file(bytes, FileAdmission::ReplaceMatching(basis))
-        .map(|_| ())
-        .map_err(|error| Error::bare(format!("{name}: {error}")))
 }
 
 /// The edited file no longer holds the seals it was given. Writing anything would be a guess
@@ -467,6 +463,32 @@ fn editable(root: &Path, name: &str) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_arguments_preserve_grouped_words_and_literal_operators() {
+        let editor = Editor::parse("code --wait \"profile one\" &&").unwrap();
+        assert_eq!(editor.program, "code");
+        assert_eq!(editor.args, ["--wait", "profile one", "&&"]);
+    }
+
+    #[test]
+    fn an_existing_editor_path_with_spaces_needs_no_compatibility_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("editor with spaces");
+        std::fs::write(&path, b"").unwrap();
+        let editor = Editor::parse(path.to_str().unwrap()).unwrap();
+        assert_eq!(editor.program, path.as_os_str());
+        assert!(editor.args.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_editor_arguments_preserve_windows_path_separators() {
+        let editor =
+            Editor::parse(r#""C:\Program Files\Zed\zed.exe" --wait "profile one""#).unwrap();
+        assert_eq!(editor.program, r"C:\Program Files\Zed\zed.exe");
+        assert_eq!(editor.args, ["--wait", "profile one"]);
+    }
 
     #[test]
     fn a_failed_edit_removes_its_private_session_and_preserves_the_error() {

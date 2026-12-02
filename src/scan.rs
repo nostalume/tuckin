@@ -35,7 +35,7 @@ pub struct Entry {
 /// The raw `[map]` rows are deliberately *not* kept: `Table` already carries every one of them
 /// in validated form, and holding both would be a second source of truth for the same text.
 ///
-/// The compiled `[ignore]` set is kept, because the walk is not its only reader: the script
+/// The compiled `[[ignore]]` set is kept, because the walk is not its only reader: the script
 /// phase gates on the same patterns, and it must gate with the same set. Recompiling them there
 /// would be a second compilation of one file's text.
 ///
@@ -197,9 +197,10 @@ impl Repo {
                     LocalEntryKind::Directory => continue,
                     LocalEntryKind::File => {}
                     other => {
-                        return Err(repository_kind(&text, other, "file").fix(
-                            "replace it with a regular file, remove it, or declare it in [ignore]",
-                        ));
+                        return Err(repository_kind(&text, other, "file").fix(format!(
+                            "replace it with a regular file, remove it, or exclude it in tuckin.toml:\n{}",
+                            crate::config::ignore_example(&text, None, false)
+                        )));
                     }
                 }
                 spellings.push(text);
@@ -584,7 +585,7 @@ mod tests {
     #[test]
     fn gating_excludes_without_translating() {
         let dir = tree();
-        // `[ignore]` is an array of rules in the schema.
+        // `[[ignore]]` is an array of rules in the schema.
         fs::write(
             dir.path().join("tuckin.toml"),
             "schema = 1\n[[ignore]]\npaths = [\"home/dir/**\"]\n",

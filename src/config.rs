@@ -16,6 +16,17 @@ use crate::spell::Platform;
 
 pub(crate) const CONFIG: &str = "tuckin.toml";
 
+pub(crate) fn ignore_example(spell: &str, platform: Option<Platform>, recursive: bool) -> String {
+    let pattern = globset::escape(spell);
+    let mut paths = toml_edit::Array::new();
+    paths.push(pattern.clone());
+    if recursive {
+        paths.push(format!("{pattern}/**"));
+    }
+    let platform = platform.map_or_else(String::new, |p| format!("platform = \"{}\"\n", p.label()));
+    format!("[[ignore]]\n{platform}paths = {paths}")
+}
+
 #[derive(Debug)]
 pub(crate) enum IdentityPath {
     Absolute(PathBuf),
@@ -289,6 +300,28 @@ pub(crate) mod compiled {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignore_examples_are_loadable_and_match_literal_paths_on_the_selected_platform() {
+        for path in ["home/a[1].txt", "home/a\"b.txt", "home/配置.toml"] {
+            let config = Config::parse(&format!(
+                "schema = 1\n{}",
+                ignore_example(path, Some(Platform::Win), false)
+            ))
+            .unwrap();
+            let win = Exclusions::new(&config.ignore, Platform::Win, &[]).unwrap();
+            let linux = Exclusions::new(&config.ignore, Platform::Linux, &[]).unwrap();
+            assert!(win.matches(path));
+            assert!(!linux.matches(path));
+            assert!(!win.matches("home/a1.txt"));
+        }
+        let config =
+            Config::parse(&format!("schema = 1\n{}", ignore_example("scripts/lib", None, true)))
+                .unwrap();
+        let exclusions = Exclusions::new(&config.ignore, Platform::current(), &[]).unwrap();
+        assert!(exclusions.matches("scripts/lib"));
+        assert!(exclusions.matches("scripts/lib/nested/helper.py"));
+    }
 
     #[test]
     fn two_sided_values_and_default_roots_are_readable() {

@@ -18,6 +18,22 @@ struct Fixture {
     target: TempDir,
 }
 
+#[path = "../src/process.rs"]
+mod process;
+
+const PROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const PROCESS_OUTPUT: usize = 8 * 1024 * 1024;
+
+trait BoundedOutput {
+    fn bounded_output(&mut self) -> std::io::Result<Output>;
+}
+
+impl BoundedOutput for Command {
+    fn bounded_output(&mut self) -> std::io::Result<Output> {
+        process::output(self.stdin(std::process::Stdio::null()), PROCESS_TIMEOUT, PROCESS_OUTPUT)
+    }
+}
+
 /// A repository with no entries yet: adoption tests need a place where the source does not
 /// exist, otherwise the first `add` would be a conflict rather than a first adoption.
 fn bare_repo() -> Fixture {
@@ -61,7 +77,7 @@ fn tuckin(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_tuckin"))
         .args(args)
         .current_dir(dir)
-        .output()
+        .bounded_output()
         .expect("the binary runs")
 }
 
@@ -72,7 +88,7 @@ fn tuckin_cached(dir: &Path, args: &[&str], cache: &Path) -> Output {
         .args(args)
         .current_dir(dir)
         .env("TUCKIN_CACHE_DIR", cache)
-        .output()
+        .bounded_output()
         .expect("the binary runs")
 }
 
@@ -81,7 +97,7 @@ fn tuckin_with_editor(dir: &Path, args: &[&str], editor: &Path) -> Output {
         .args(args)
         .current_dir(dir)
         .env("EDITOR", editor)
-        .output()
+        .bounded_output()
         .expect("the binary runs")
 }
 
@@ -243,7 +259,7 @@ fn git_repository(dir: &Path) {
             .env("GIT_AUTHOR_EMAIL", "tuckin@example.invalid")
             .env("GIT_COMMITTER_NAME", "tuckin")
             .env("GIT_COMMITTER_EMAIL", "tuckin@example.invalid")
-            .output()
+            .bounded_output()
             .expect("git runs");
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     };
@@ -765,7 +781,7 @@ fn init_creates_a_skeleton_and_reports_publication_without_git() {
             .current_dir(dir.path())
             .env("PATH", empty_path.path())
             .args(args)
-            .output()
+            .bounded_output()
             .unwrap()
     };
     let missing = run(&["init", "--from", "https://example.invalid/dotfiles"]);
@@ -806,7 +822,7 @@ fn init_clones_a_repository_and_reports_publication() {
     let out = Command::new(env!("CARGO_BIN_EXE_tuckin"))
         .args(["init", "--from", &source])
         .current_dir(dest.path())
-        .output()
+        .bounded_output()
         .expect("the binary runs");
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("cloned\t{source}\n"));
@@ -824,7 +840,7 @@ fn init_refuses_a_clone_without_a_config() {
     let out = Command::new(env!("CARGO_BIN_EXE_tuckin"))
         .args(["init", "--from", &slash(bare.path())])
         .current_dir(dest.path())
-        .output()
+        .bounded_output()
         .expect("the binary runs");
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8(out.stderr).unwrap().contains("has no tuckin.toml"));
@@ -1053,7 +1069,7 @@ fn link_directory(target: &Path, link: &Path) {
         .args(["/c", "mklink", "/J"])
         .arg(link)
         .arg(target)
-        .output()
+        .bounded_output()
         .expect("cmd runs");
     assert!(out.status.success(), "{out:?}");
 }
@@ -1144,13 +1160,51 @@ fn edit_refuses_a_missing_file() {
 }
 
 #[test]
+fn edit_passes_editor_arguments_before_the_filename() {
+    let f = fixture();
+    let outside = TempDir::new().unwrap();
+    #[cfg(windows)]
+    let editor = executable(
+        outside.path(),
+        "editor with spaces.cmd",
+        "@echo off\r\nif not \"%~1\"==\"--wait\" exit /b 21\r\nif not \"%~2\"==\"profile one\" exit /b 22\r\necho # edited>> \"%~3\"\r\n",
+    );
+    #[cfg(unix)]
+    let editor = executable(
+        outside.path(),
+        "editor with spaces.sh",
+        "#!/bin/sh\n[ \"$1\" = --wait ] || exit 21\n[ \"$2\" = 'profile one' ] || exit 22\nprintf '# edited\\n' >> \"$3\"\n",
+    );
+    let alias = if cfg!(windows) { "code.cmd" } else { "code" };
+    executable(outside.path(), alias, fs::read(&editor).unwrap());
+    for setting in [
+        format!("\"{}\" --wait \"profile one\"", slash(&editor)),
+        "code --wait \"profile one\"".into(),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_tuckin"))
+            .current_dir(f.repo.path())
+            .arg("edit")
+            .env("PATH", outside.path())
+            .env("EDITOR", setting)
+            .bounded_output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty());
+    }
+    assert_eq!(
+        fs::read_to_string(f.repo.path().join("tuckin.toml")).unwrap().matches("# edited").count(),
+        2
+    );
+}
+
+#[test]
 fn edit_without_editor_is_a_usage_error() {
     let f = fixture();
     let out = Command::new(env!("CARGO_BIN_EXE_tuckin"))
         .args(["edit"])
         .current_dir(f.repo.path())
         .env_remove("EDITOR")
-        .output()
+        .bounded_output()
         .expect("the binary runs");
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8(out.stderr).unwrap().contains("$EDITOR"));
@@ -1383,7 +1437,7 @@ fn losing_the_state_key_leaves_old_records_unverified() {
             .current_dir(f.repo.path())
             .env("TUCKIN_STATE_DIR", state.path())
             .args(args)
-            .output()
+            .bounded_output()
             .unwrap()
     };
     let seed = run(&first, &["apply", "--no-scripts"]);
@@ -1778,7 +1832,7 @@ fn a_ps1_script_uses_powershell_7() {
         ),
     );
     let has_powershell_7 = which::which_all("pwsh.exe").into_iter().flatten().any(|path| {
-        Command::new(path).arg("--version").output().is_ok_and(|output| {
+        Command::new(path).arg("--version").bounded_output().is_ok_and(|output| {
             output.status.success() && output.stdout.starts_with(b"PowerShell 7.")
         })
     });
@@ -1805,7 +1859,7 @@ fn missing_interpreters_are_reported_before_publication() {
             .current_dir(f.repo.path())
             .env("PATH", empty_path.path())
             .args(args)
-            .output()
+            .bounded_output()
             .unwrap()
     };
 
@@ -1841,7 +1895,7 @@ fn a_cached_shell_script_needs_no_installed_interpreter_to_skip_it() {
         .env("TUCKIN_CACHE_DIR", cache.path())
         .env("PATH", empty_path.path())
         .arg("apply")
-        .output()
+        .bounded_output()
         .unwrap();
     assert!(next.status.success(), "{next:?}");
     assert_eq!(fs::read_to_string(marker).unwrap(), "ran\n");
@@ -1900,7 +1954,7 @@ fn gate_cache_follows_real_commits_packed_refs_and_worktrees() {
                 "commit.gpgsign=false",
             ])
             .args(args)
-            .output()
+            .bounded_output()
             .unwrap();
         assert!(out.status.success(), "git {args:?}: {out:?}");
     };
@@ -2479,7 +2533,7 @@ fn f3_unattended_apply_needs_no_extra_input() {
     for (name, value) in envs {
         command.env(name, value);
     }
-    let out = command.output().expect("the binary runs");
+    let out = command.bounded_output().expect("the binary runs");
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(fs::read(f.target.path().join("a.txt")).unwrap(), b"unattended");
     use std::os::unix::fs::PermissionsExt;
@@ -2553,7 +2607,7 @@ fn a_junction_target_is_refused_not_followed() {
         .args(["/c", "mklink", "/J"])
         .arg(&junction)
         .arg(&real)
-        .output()
+        .bounded_output()
         .expect("cmd runs");
     assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
 
@@ -2674,7 +2728,7 @@ fn tuckin_age(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
     for (name, value) in envs {
         command.env(name, value);
     }
-    command.output().expect("the binary runs")
+    command.bounded_output().expect("the binary runs")
 }
 
 /// A run with both age variables cleared and `$EDITOR` pointed at a script.
@@ -2689,7 +2743,7 @@ fn tuckin_edited(dir: &Path, args: &[&str], envs: &[(&str, &str)], editor: &Path
     for (name, value) in envs {
         command.env(name, value);
     }
-    command.output().expect("the binary runs")
+    command.bounded_output().expect("the binary runs")
 }
 
 /// A private key never reaches a stream.
@@ -2847,23 +2901,23 @@ fn configure_armored_identity(dir: &Path, path: &Path, passphrase: &str) {
 }
 
 fn tuckin_secret_input(dir: &Path, args: &[&str], identity: &Path, input: &[u8]) -> Output {
-    use std::io::Write;
+    use std::io::{Seek, Write};
     use std::process::Stdio;
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tuckin"))
-        .current_dir(dir)
-        .args(args)
-        .env("AGE_IDENTITY_FILE", identity)
-        .env_remove("AGE_PASSPHRASE")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    if let Err(error) = child.stdin.take().unwrap().write_all(input) {
-        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
-    }
-    child.wait_with_output().unwrap()
+    let mut input_file = tempfile::tempfile().unwrap();
+    input_file.write_all(input).unwrap();
+    input_file.rewind().unwrap();
+    process::output(
+        Command::new(env!("CARGO_BIN_EXE_tuckin"))
+            .current_dir(dir)
+            .args(args)
+            .env("AGE_IDENTITY_FILE", identity)
+            .env_remove("AGE_PASSPHRASE")
+            .stdin(Stdio::from(input_file)),
+        PROCESS_TIMEOUT,
+        PROCESS_OUTPUT,
+    )
+    .unwrap()
 }
 
 #[test]
@@ -3392,7 +3446,7 @@ fn a_restrictive_umask_keeps_the_sealed_target_readable() {
             .current_dir(f.repo.path())
             .env("AGE_IDENTITY_FILE", &identity)
             .env_remove("AGE_PASSPHRASE")
-            .output()
+            .bounded_output()
             .unwrap();
         assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     };
@@ -3959,7 +4013,7 @@ fn windows_private_files_create_replace_and_repair_a_sealed_target() {
             .arg(script)
             .args(["-Phase", phase, "-Root"])
             .arg(f.target.path())
-            .output()
+            .bounded_output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
         print!("{}", String::from_utf8_lossy(&out.stdout));

@@ -18,7 +18,7 @@ serde_json = "1.0"
 serde = { version = "1.0.229", features = ["derive"] }
 # Home and system directories.
 dirs = "7.0.0"
-# [ignore] globs.
+# [[ignore]] path globs.
 globset = "0.4.21"
 # Executable lookup for the `which` template helper and script interpreters.
 which = "8.0.6"
@@ -53,11 +53,12 @@ tempfile = "3.27"
 # The Windows CLI publishes sealed targets on local NTFS.
 pulith = { version = "0.2.0", default-features = false, features = ["windows-private-preview"] }
 # Atomically create an inheritable private ACL for Windows editor workspaces.
-windows-sys = { version = "0.61.2", features = ["Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Threading"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Threading", "Win32_UI_Shell"] }
 
 [target.'cfg(unix)'.dependencies]
 # Nonblocking reads keep interpreter probes bounded without background readers.
 libc = "0.2.191"
+shlex = "2.0.1"
 
 [profile.release]
 opt-level = "s"

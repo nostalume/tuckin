@@ -170,6 +170,27 @@ unsafe fn same_ace(left: *const ACL, right: *const ACL) -> bool {
     }
 }
 
+/// Parse the native Windows command line without invoking its command processor.
+pub(super) fn editor_args(text: &str) -> io::Result<Vec<OsString>> {
+    use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+    let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let mut count = 0;
+    // SAFETY: wide is terminated and count is a writable out parameter.
+    let words = unsafe { CommandLineToArgvW(wide.as_ptr(), &mut count) };
+    if words.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let _allocation = LocalAllocation(words.cast());
+    // SAFETY: the API returned count terminated strings in the live allocation.
+    Ok(unsafe { std::slice::from_raw_parts(words, count as usize) }
+        .iter()
+        .map(|&word| {
+            let length = (0..).find(|&index| unsafe { *word.add(index) } == 0).unwrap();
+            OsString::from_wide(unsafe { std::slice::from_raw_parts(word, length) })
+        })
+        .collect())
+}
+
 /// Give editors a conventional drive path when it resolves to the same file.
 pub(super) fn editor_path(path: &Path) -> Cow<'_, Path> {
     if matches!(

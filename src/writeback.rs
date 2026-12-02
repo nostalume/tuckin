@@ -45,7 +45,7 @@ const SKELETON: &str = "schema = 1\n";
 /// `note` is `Some(target)` for an adoption, which names both ends of the copy, and `None` for a
 /// write back into a source, which the source spelling already identifies. The report is a
 /// projection of the pending set, so a command cannot print a row it did not write.
-struct Pending {
+pub(crate) struct Pending {
     spell: String,
     bytes: Vec<u8>,
     note: Option<String>,
@@ -64,7 +64,7 @@ impl Pending {
     }
 
     /// Write-back: the target's bytes replace the source's, and the spelling is the whole story.
-    fn recaptured(spell: &str, bytes: Vec<u8>, source: &[u8]) -> Pending {
+    pub(crate) fn recaptured(spell: &str, bytes: Vec<u8>, source: &[u8]) -> Pending {
         Pending {
             spell: spell.to_string(),
             bytes,
@@ -92,7 +92,7 @@ impl Pending {
         }
     }
 
-    fn publish(&self, root: &Path) -> Result<(), Error> {
+    pub(crate) fn publish(&self, root: &Path) -> Result<(), Error> {
         check_repository_destination(root, &self.spell)?;
         LocalPath::new(root.join(&self.spell))
             .and_then(|target| target.publish_file(&self.bytes, self.admission.clone()))
@@ -631,20 +631,10 @@ fn changed_seal(
     value: &[u8],
     rekey: bool,
 ) -> Result<Option<String>, Error> {
-    if rekey {
-        return Recipients::require(recipients)?
-            .seal(value)
-            .map(Some)
-            .map_err(|failure| failure.diag(spell, seal).into());
-    }
-    let current = vault.unseal(ciphertext).map_err(|failure| failure.diag(spell, seal))?;
-    if current == value {
-        return Ok(None);
-    }
-    Recipients::require(recipients)?
-        .seal(value)
-        .map(Some)
-        .map_err(|failure| failure.diag(spell, seal).into())
+    let current = (!rekey)
+        .then(|| vault.unseal(ciphertext).map_err(|failure| failure.diag(spell, seal)))
+        .transpose()?;
+    crate::seal::changed_body(spell, seal, current.as_deref(), value, recipients)
 }
 
 fn body_encoding(spell: &str) -> Error {
@@ -666,7 +656,7 @@ fn template_hole(spell: &str) -> Error {
         .into()
 }
 
-/// The one spelling a whole-file seal may have. `outline` proved the file holds nothing else, so
+/// The one spelling a whole-file seal may have. the source layout proved the file holds nothing else, so
 /// rebuilding the container from these tags cannot move any other byte.
 fn whole_seal(body: &str) -> Vec<u8> {
     format!("{{{{#seal}}}}{body}{{{{/seal}}}}").into_bytes()
@@ -690,8 +680,8 @@ fn ensure_empty(root: &Path) -> Result<(), Error> {
 }
 
 /// The clone is built beside the destination, validated, and only then swapped in. A failed
-/// clone, a source without a configuration, or a failed swap leaves the current directory as it
-/// was and removes the temporary clone.
+/// clone, invalid layout or failed installation attempts cleanup and directory restoration.
+/// Failed recovery retains the original error and names the paths that need attention.
 fn clone_here(root: &Path, source: &str) -> Result<(), Error> {
     let parent = root
         .parent()
@@ -708,7 +698,11 @@ fn clone_here(root: &Path, source: &str) -> Result<(), Error> {
         })
         .and_then(|()| swap(root, parent, &temp));
     if outcome.is_err() {
-        let _ = fs::remove_dir_all(&temp);
+        let cleanup = match fs::remove_dir_all(&temp) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            result => result.map_err(|error| io_error("remove temporary clone", &temp, &error)),
+        };
+        return Error::after_cleanup(outcome, cleanup);
     }
     outcome
 }
@@ -752,26 +746,80 @@ fn spare_dir(parent: &Path) -> Result<PathBuf, Error> {
     Err(Error::bare(format!("{}: no free clone directory", parent.display())))
 }
 
-/// One rename replaces the empty destination with the clone; neither reader nor the next command
-/// can see a half-populated repository.
+/// Remove the empty destination, then rename the validated clone into place.
 fn swap(root: &Path, parent: &Path, temp: &Path) -> Result<(), Error> {
-    // Windows will not remove or rename the directory a process is running in. Leaving it first
-    // is the observable difference between an atomic swap and a vanished current directory.
+    // Windows cannot remove or rename this process's current directory.
     env::set_current_dir(parent).map_err(|e| io_error("change directory", parent, &e))?;
+    let mut removed = false;
     let result = (|| {
         fs::remove_dir(root).map_err(|e| io_error("remove empty directory", root, &e))?;
+        removed = true;
         fs::rename(temp, root).map_err(|e| io_error("rename clone into place", root, &e))
     })();
-    if result.is_err() {
-        // The rename did not happen. Put an empty directory back; the caller removes the clone.
-        let _ = fs::create_dir(root);
-    }
-    let _ = env::set_current_dir(root);
-    result
+    let result = if result.is_err() && removed {
+        Error::after_cleanup(
+            result,
+            fs::create_dir(root).map_err(|error| io_error("restore empty directory", root, &error)),
+        )
+    } else {
+        result
+    };
+    Error::after_cleanup(
+        result,
+        env::set_current_dir(root)
+            .map_err(|error| io_error("restore current directory", root, &error)),
+    )
 }
 
 fn io_error(action: &str, path: &Path, error: &std::io::Error) -> Error {
     // Diagnostics keep the native spelling: a path in an error message is something the reader
     // may paste back into this shell. Only result text has one canonical spelling.
     Error::bare(format!("{}: cannot {action}: {error}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    #[test]
+    fn a_failed_clone_installation_restores_the_directory_in_its_own_process() {
+        for occupied in [false, true] {
+            let base = TempDir::new().unwrap();
+            let root = base.path().join("repository");
+            fs::create_dir(&root).unwrap();
+            if occupied {
+                fs::write(root.join("keep"), b"keep").unwrap();
+            }
+            let out = crate::process::output(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "writeback::tests::clone_recovery_child", "--nocapture"])
+                    .env("TUCKIN_CLONE_TEST", &root)
+                    .stdin(Stdio::null()),
+                Duration::from_secs(60),
+                64 * 1024,
+            )
+            .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stdout).contains("restored\t"), "{out:?}");
+            assert!(root.is_dir());
+            assert_eq!(fs::read_dir(&root).unwrap().count(), usize::from(occupied));
+        }
+    }
+
+    #[test]
+    fn clone_recovery_child() {
+        let Some(root) = std::env::var_os("TUCKIN_CLONE_TEST") else { return };
+        let root = PathBuf::from(root);
+        env::set_current_dir(&root).unwrap();
+        let result = swap(&root, root.parent().unwrap(), &root.with_file_name("missing-clone"));
+        assert!(matches!(result, Err(Error::Bare(_))), "{result:?}");
+        assert_eq!(
+            env::current_dir().unwrap().canonicalize().unwrap(),
+            root.canonicalize().unwrap()
+        );
+        println!("restored\t{}", root.display());
+    }
 }

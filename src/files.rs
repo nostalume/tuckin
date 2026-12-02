@@ -36,7 +36,10 @@ impl OtherKind {
             .missing("an empty position or a regular file")
             .current(format!("{}, at {target}", self.label()))
             .why("a target is occupied by something that is not a regular file; it is not followed")
-            .fix("move that object out of the way, or add an [ignore] rule for this entry")
+            .fix(format!(
+                "move that object out of the way, or exclude the entry in tuckin.toml:\n{}",
+                crate::config::ignore_example(spell, None, false)
+            ))
     }
 }
 

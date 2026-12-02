@@ -331,7 +331,8 @@ fn resolve_with<'a>(
                         .missing(interpreter.name())
                         .current("no usable interpreter was found on this machine")
                         .why("apply resolves interpreters before publishing the target files")
-                        .fix("make the interpreter available, exclude the script with [[ignore]], or use --no-scripts"),
+                        .fix(format!("make the interpreter available, use --no-scripts, or exclude it in tuckin.toml:\n{}",
+                            crate::config::ignore_example(&script.spell, None, false))),
                 );
                 continue;
             };
@@ -347,7 +348,7 @@ impl Repo {
     ///
     /// Gating runs first, for every name whatever kind of thing it is. That is what lets a helper
     /// library live in `scripts/lib`: the directory and its contents are two spellings, and
-    /// `[ignore] = ["scripts/lib", "scripts/lib/**"]` names both. A flat rule applied before
+    /// `[[ignore]]` with `paths = ["scripts/lib", "scripts/lib/**"]` names both. A flat rule applied before
     /// gating would make the helper impossible and, worse, would report it as a mistake.
     ///
     /// Failures are collected, in spelling byte order, like the file segment: one run shows every
@@ -548,7 +549,10 @@ fn not_a_script(spell: &str, kind: LocalEntryKind) -> Diag {
         .missing("a regular file")
         .current(current)
         .why("scripts/ is flat: a script is a regular file directly inside it")
-        .fix("move the helper out of scripts/, or add an [ignore] rule for this spelling")
+        .fix(format!(
+            "move the helper out of scripts/, or exclude it in tuckin.toml:\n{}",
+            crate::config::ignore_example(spell, None, kind == LocalEntryKind::Directory)
+        ))
 }
 
 /// A filename outside the built-in Windows and interpreted script rules.
@@ -558,7 +562,10 @@ fn not_dispatchable(spell: &str) -> Diag {
         .missing("a supported script extension (.sh, .bash, .lua, .ps1, .py, .cmd, .bat or .exe)")
         .current("a name outside the dispatch table")
         .why("Windows requires a known interpreter or a native executable")
-        .fix("rename the script to a name in the table, or exclude it with [[ignore]]")
+        .fix(format!(
+            "rename it to a supported extension, or exclude it in tuckin.toml:\n{}",
+            crate::config::ignore_example(spell, None, false)
+        ))
 }
 
 #[cfg(test)]

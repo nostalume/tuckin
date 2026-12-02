@@ -166,6 +166,8 @@ After all candidates are prepared, publish each actual source once, then confirm
 
 Explicit `absorb FILE --seal[=NAME]` chooses the selected target as authoritative, bypassing baseline ambiguity. It encrypts at the resolved definition and leaves references intact. Without `--rekey` a filled old seal must still open; adding it permits replacement from trusted input without that old identity.
 
+`absorb --seal` requires a source consumer with a target on this machine; `NAME` is the patch name. Use `edit tuckin.toml --seal=KEY` to supply a shared definition directly rather than searching for a target for the configuration file.
+
 <a id="scripts"></a>
 
 ## Script execution
@@ -199,7 +201,7 @@ A file named with the `gate-` prefix can reuse a successful run at the same repo
 | `diff --patch PATH` | Preview one exact source. A textual preview is bounded to 24 body lines and 76 columns, with limits of 64 KiB and 4096 lines per side and 65,536 comparison cells after common edges are removed. It omits binary, sealed, and over-limit content. |
 | `apply [--no-scripts] [--overwrite] [--list \| --patch] [PATH…]` | Publish files, then run enabled scripts. `--overwrite` requires exact file paths. Terminal output samples up to six completed publications. Redirected default output keeps `created`, `overwritten`, `unchanged`, and `bytes` (integer, or `redacted` after private publication). `--list` emits `create`, `overwrite`, or `repair` and the source path for each completed publication. `--patch` shows the bounded applied change for one exact file. On failure, any completed publications are reported on stderr. |
 | `add [--encrypt] PATH…` | Adopt existing targets into new sources. |
-| `edit [PATH…]` | Invoke the executable named by `EDITOR` without parsing shell arguments. The default path is `tuckin.toml`. Explicit seal modes are defined above. |
+| `edit [PATH…]` | Parse `EDITOR` into a program and arguments, append the file path directly, and do not evaluate the variable as a shell command. Windows uses native command-line quoting; POSIX uses shell-style lexical splitting. An existing complete executable path retains its literal meaning, including spaces. Ordinary editing defaults to `tuckin.toml`; `--rekey` alone without paths covers the full ciphertext inventory. See explicit seal operations above. |
 | `absorb [PATH…]` | Collect target changes into sources. Explicit seal modes are defined above. |
 
 With no paths, `status`, `diff`, `apply`, and `absorb` select the entire admitted repository. Results go to stdout and diagnostics go to stderr. Success returns 0. A successful `diff` with differences, including blocked ones, returns 1. Usage and operation failures return 2. A coded diagnostic carries a subject and the fields `missing`, `current`, `why`, and `fix`. Some usage or I/O failures have an uncoded message.

@@ -174,6 +174,19 @@ pub enum ApplyPhase {
 }
 
 impl Error {
+    pub(crate) fn after_cleanup<T>(
+        result: Result<T, Self>,
+        cleanup: Result<(), Self>,
+    ) -> Result<T, Self> {
+        match (result, cleanup) {
+            (result, Ok(())) => result,
+            (Ok(_), Err(error)) => Err(error),
+            (Err(cause), Err(cleanup)) => {
+                Err(Self::Cleanup { cause: Box::new(cause), cleanup: Box::new(cleanup) })
+            }
+        }
+    }
+
     pub(crate) fn at_source(mut self, source: &str, line: usize, column: usize) -> Self {
         if let Self::Diag(diag) = &mut self {
             if diag.code == Code::R1 {

@@ -47,7 +47,7 @@ impl Written {
 /// one count line.
 ///
 /// `ignored` is the one `status` line whose second column is a number rather than a path. It is
-/// printed only when non-zero: a repository with no `[ignore]` has byte-for-byte the output it
+/// printed only when non-zero: a repository with no `[[ignore]]` has byte-for-byte the output it
 /// had before the guard rail existed. It counts the *whole* scan, so `[PATH]` does not narrow
 /// it; a declaration is a fact about the repository, not about a selection.
 pub fn status(items: &[Item], undeclared: &[String], ignored: usize) -> String {

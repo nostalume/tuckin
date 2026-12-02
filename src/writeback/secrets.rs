@@ -10,7 +10,7 @@ use crate::diag::{Code, Diag, Error};
 use crate::files::{open_regular, read_opened};
 use crate::patch::{self, Selector};
 use crate::scan::{Repo, is_metadata, read_source};
-use crate::seal::{IdentityLocation, Recipients, Vault};
+use crate::seal::{self, IdentityLocation, Recipients, Vault};
 use crate::spell;
 
 use super::maintenance::{self, Selection};
@@ -138,10 +138,9 @@ pub(crate) fn change_seals(
             .fix("supply one line or use a between patch")
             .into());
     }
-    let changed = if old.as_deref() == Some(value.as_slice()) {
-        false
-    } else {
-        let sealed = recipients.seal(&value).map_err(|failure| failure.diag(path, ordinal))?;
+    let changed = if let Some(sealed) =
+        seal::changed_body(path, ordinal, old.as_deref(), &value, Some(recipients))?
+    {
         let replacement =
             if body.old.is_some() { sealed.into_bytes() } else { whole_seal(&sealed) };
         let mut result = source[..body.span.start].to_vec();
@@ -149,6 +148,8 @@ pub(crate) fn change_seals(
         result.extend_from_slice(&source[body.span.end..]);
         Pending::recaptured(path, result, &source).publish(root)?;
         true
+    } else {
+        false
     };
     let mut report = format!("{}\t{path}", if changed { "sealed" } else { "unchanged" });
     if let Some(name) = body.patch.and_then(|patch| patch.name.as_deref()) {
@@ -222,7 +223,9 @@ pub(super) fn read_secret(path: &str, name: Option<&str>) -> Result<Vec<u8>, Err
         bytes
     };
     if bytes.is_empty() {
-        return Err(Error::bare(format!("{path}: empty secret input")));
+        return Err(Error::bare(format!(
+            "{path}: empty secret input; enter a nonempty value at the hidden prompt or pipe its raw bytes to stdin; nothing was written"
+        )));
     }
     Ok(bytes)
 }

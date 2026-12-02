@@ -346,9 +346,9 @@ impl Table {
                 .why("every spelling must start at a managed root")
                 .fix(format!(
                     "add `[map.\"{0}\"]` with posix and win values (or fix the root name), \
-                     or add \"{1}\" to [ignore] if this is repository furniture",
+                     or exclude repository furniture in tuckin.toml:\n{1}",
                     segs[0],
-                    spell.text()
+                    crate::config::ignore_example(spell.text(), None, false)
                 ))
         })?;
         let value = key.value(platform).ok_or_else(|| {
@@ -554,7 +554,8 @@ fn bad_spell(spell: &str, what: &str) -> Diag {
         .why("a spelling is relative to the repository and has at least a root and one segment")
         .fix(format!(
             "write it as `home/<path>` with `/` separators, \
-             or add \"{spell}\" to [ignore] if it is repository furniture"
+             or exclude repository furniture in tuckin.toml:\n{}",
+            crate::config::ignore_example(spell, None, false)
         ))
 }
 
@@ -606,7 +607,10 @@ where
                     platform.label()
                 ))
                 .why("one target may be claimed by at most one entry, on either platform")
-                .fix("delete one of the two entries, or add an [ignore] rule for one platform"));
+                .fix(format!(
+                    "delete one entry, or exclude it on this platform in tuckin.toml:\n{}",
+                    crate::config::ignore_example(spell, Some(platform), false)
+                )));
         }
         seen.insert(folded, spell);
     }
@@ -691,6 +695,7 @@ fn check_expressible(path: &str, platform: Platform, spell: &str) -> Result<(), 
                 spell,
                 path,
                 format!("segment `{seg}` is {units} units, limit is 255"),
+                platform,
             ));
         }
         if platform == Platform::Win {
@@ -708,16 +713,31 @@ fn check_win_segment(spell: &str, path: &str, seg: &str) -> Result<(), Diag> {
         .chars()
         .find(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || (*c as u32) < 0x20);
     if let Some(c) = bad_char {
-        return Err(not_expressible(spell, path, format!("`{c}` is reserved on Windows")));
+        return Err(not_expressible(
+            spell,
+            path,
+            format!("`{c}` is reserved on Windows"),
+            Platform::Win,
+        ));
     }
     if seg.ends_with('.') || seg.ends_with(' ') {
-        return Err(not_expressible(spell, path, "a segment ends with `.` or a space".to_string()));
+        return Err(not_expressible(
+            spell,
+            path,
+            "a segment ends with `.` or a space".to_string(),
+            Platform::Win,
+        ));
     }
     // A device name is reserved with or without an extension, so `CON.txt` and `NUL.log` are
     // devices too: the stem decides.
     let stem = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
     if is_device(&stem) {
-        return Err(not_expressible(spell, path, format!("`{seg}` is a reserved device name")));
+        return Err(not_expressible(
+            spell,
+            path,
+            format!("`{seg}` is a reserved device name"),
+            Platform::Win,
+        ));
     }
     Ok(())
 }
@@ -735,12 +755,15 @@ fn numbered_device(stem: &str, prefix: &str) -> bool {
         && matches!(stem.as_bytes()[prefix.len()], b'1'..=b'9')
 }
 
-fn not_expressible(spell: &str, path: &str, reason: String) -> Diag {
+fn not_expressible(spell: &str, path: &str, reason: String, platform: Platform) -> Diag {
     Diag::new(Code::P1, spell)
         .missing("a path this platform can represent")
         .current(format!("{path}: {reason}"))
         .why("translation must not rename, trim or escape")
-        .fix(format!("add `\"{spell}\"` to [ignore] on this platform"))
+        .fix(format!(
+            "exclude it on this platform in tuckin.toml:\n{}",
+            crate::config::ignore_example(spell, Some(platform), false)
+        ))
 }
 
 /// Counters that turn two structural claims into numbers. Thread-local because the test harness
@@ -872,26 +895,26 @@ mod tests {
 
     /// A declaration is offered only where it is a real way out: shape failures and unmapped
     /// roots are outside the derivation domain. An anchor in the wrong place or a missing
-    /// platform value are accidents *inside* it — adding `[ignore]` there would delete the
+    /// platform value are accidents *inside* it — adding `[[ignore]]` there would delete the
     /// entry instead of fixing it.
     #[test]
     fn a_shape_failure_offers_both_exits() {
         let text = Spell::parse("README.md").unwrap_err().to_string();
         assert!(text.contains("home/<path>"), "{text}");
-        assert!(text.contains("[ignore]"), "{text}");
+        assert!(text.contains("[[ignore]]"), "{text}");
     }
 
     #[test]
     fn an_unmapped_root_offers_both_exits() {
         let text = table().translate(&sp("docs/spec.md"), Platform::Posix).unwrap_err().to_string();
         assert!(text.contains("[map.\"docs\"]"), "{text}");
-        assert!(text.contains("[ignore]"), "{text}");
+        assert!(text.contains("[[ignore]]"), "{text}");
     }
 
     #[test]
     fn domain_internal_failures_keep_one_fix() {
         let anchor = Spell::parse("home/a/@b").unwrap_err().to_string();
-        assert!(!anchor.contains("[ignore]"), "{anchor}");
+        assert!(!anchor.contains("[[ignore]]"), "{anchor}");
         let one_sided = Table::new(&[RawKey {
             key: "home".into(),
             posix: Some("dirs:home".into()),
@@ -899,7 +922,7 @@ mod tests {
         }])
         .unwrap();
         let missing = one_sided.translate(&sp("home/a"), Platform::Win).unwrap_err().to_string();
-        assert!(!missing.contains("[ignore]"), "{missing}");
+        assert!(!missing.contains("[[ignore]]"), "{missing}");
         assert!(!missing.contains("platform presence"), "{missing}");
     }
 

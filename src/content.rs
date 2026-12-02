@@ -49,15 +49,7 @@ pub struct Block {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealSite {
     pub seal: usize,
-    pub container: Container,
     pub body: Vec<u8>,
-}
-
-/// A seal fills either an entire file or the body of a patch block.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Container {
-    Whole,
-    Patch,
 }
 
 /// A source file after the content pipeline. The bytes of a whole file are final; a patch file
@@ -100,22 +92,6 @@ impl Rendered {
             Rendered::Patch(blocks) => blocks.iter().any(|block| block.seal.is_some()),
         }
     }
-}
-
-/// What `absorb` and `edit` may treat as a hole, read from the tree without rendering.
-///
-/// `Plain` and `Template` are whole-form answers; `Patch` lists only the sealed bodies, because
-/// a text body's collection is the patch write-back's job.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Outline {
-    /// The whole file is a literal, with or without escaped delimiters.
-    Plain,
-    /// Whole form with exactly one seal and no other bytes: the seal body is the hole.
-    Whole(SealSite),
-    /// Whole form with a template node whose value the source does not hold.
-    Template,
-    /// Patch form: the sealed bodies, in source order.
-    Patch(Vec<SealSite>),
 }
 
 mod render;
@@ -218,7 +194,7 @@ fn whole_shape(spell: &str, template: &Template) -> Result<WholeShape, Error> {
         check_whole(spell, template)?;
         return Ok(WholeShape::Template);
     }
-    let site = exclusive_seal(spell, &template.elements, template, Container::Whole, 1)?;
+    let site = exclusive_seal(spell, &template.elements, template, 1)?;
     Ok(WholeShape::Seal(site))
 }
 
@@ -476,7 +452,7 @@ fn check_patch<'a>(
     let body = block.template.as_ref().expect("a block always has a body");
     let body = if body.elements.iter().any(is_seal_element) {
         *next_seal += 1;
-        BodySpec::Seal(exclusive_seal(spell, &body.elements, body, Container::Patch, *next_seal)?)
+        BodySpec::Seal(exclusive_seal(spell, &body.elements, body, *next_seal)?)
     } else {
         check_nodes(spell, &body.elements, body)?;
         BodySpec::Text(body)
@@ -492,7 +468,6 @@ fn exclusive_seal(
     spell: &str,
     elements: &[TemplateElement],
     owner: &Template,
-    container: Container,
     ordinal: usize,
 ) -> Result<SealSite, Error> {
     let mut found = None;
@@ -504,7 +479,7 @@ fn exclusive_seal(
                 if found.is_some() {
                     return Err(second_seal(spell, at));
                 }
-                found = Some(check_seal(spell, block, at, container.clone(), ordinal)?);
+                found = Some(check_seal(spell, block, at, ordinal)?);
             }
             _ => return Err(seal_not_exclusive(spell, at)),
         }
@@ -518,7 +493,6 @@ fn check_seal(
     spell: &str,
     block: &HelperTemplate,
     at: (usize, usize),
-    container: Container,
     ordinal: usize,
 ) -> Result<SealSite, Error> {
     if !block.params.is_empty()
@@ -542,30 +516,7 @@ fn check_seal(
     } else {
         seal::decode_body(&text).ok_or_else(|| seal_body_not_base64(spell, at, ordinal, &text))?
     };
-    Ok(SealSite { seal: ordinal, container, body })
-}
-
-/// The tree without rendering: what `absorb` and `edit` may write back through.
-///
-/// Lists the source shape and its seals without evaluating expressions or opening any seal.
-pub fn outline(spell: &str, source: &[u8]) -> Result<Outline, Error> {
-    let Some(template) = parse_source(spell, source)? else {
-        return Ok(Outline::Plain);
-    };
-    Ok(match source_form(spell, source, &template)? {
-        SourceForm::Text if has_expressions(&template) => Outline::Template,
-        SourceForm::Text => Outline::Plain,
-        SourceForm::Sealed(site) => Outline::Whole(site),
-        SourceForm::Patch(specs) => Outline::Patch(
-            specs
-                .into_iter()
-                .filter_map(|spec| match spec.body {
-                    BodySpec::Seal(site) => Some(site),
-                    BodySpec::Text(_) => None,
-                })
-                .collect(),
-        ),
-    })
+    Ok(SealSite { seal: ordinal, body })
 }
 
 /// The source determines a body's reverse capability before target bytes are observed.
@@ -599,6 +550,24 @@ pub(crate) enum SourceLayout {
     Template(Option<Binding>),
     Sealed(SealSite, Range<usize>),
     Patch(Vec<SourceBlock>),
+}
+
+impl SourceLayout {
+    pub(crate) fn into_seals(self) -> Vec<(SealSite, Range<usize>)> {
+        match self {
+            Self::Sealed(site, span) => vec![(site, span)],
+            Self::Patch(blocks) => blocks
+                .into_iter()
+                .filter_map(|patch| {
+                    patch
+                        .block
+                        .seal
+                        .map(|seal| (SealSite { seal, body: patch.block.body }, patch.span))
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 pub(crate) fn source_layout(spell: &str, source: &[u8]) -> Result<SourceLayout, Error> {
@@ -1404,7 +1373,6 @@ mod tests {
     fn a_whole_file_that_is_one_seal_yields_its_container_and_ciphertext() {
         let site = seal_site(&plain(), "{{#seal}}AAAA{{/seal}}");
         assert_eq!(site.seal, 1);
-        assert_eq!(site.container, Container::Whole);
         assert_eq!(site.body, vec![0, 0, 0]);
     }
 
@@ -1493,55 +1461,49 @@ mod tests {
         assert!(err.to_string().contains("shares the seal"));
     }
 
-    // --- outline -------------------------------------------------------------------------------
+    // --- source layout -------------------------------------------------------------------------
 
     #[test]
-    fn outline_separates_plain_text_from_a_template() {
-        assert_eq!(outline("home/x", b"no tags\n").unwrap(), Outline::Plain);
-        assert_eq!(outline("home/x", b"\xff{{x").unwrap(), Outline::Plain);
-        assert_eq!(outline("home/x", b"{{x}}\n").unwrap(), Outline::Template);
-        assert_eq!(outline("home/x", b"\\{{x}}\n").unwrap(), Outline::Plain);
-    }
-
-    #[test]
-    fn outline_reads_a_whole_seal_without_opening_it() {
-        let outline = outline("home/x", b"{{#seal}}AAAA{{/seal}}").unwrap();
-        assert_eq!(
-            outline,
-            Outline::Whole(SealSite { seal: 1, container: Container::Whole, body: vec![0, 0, 0] })
-        );
-    }
-
-    #[test]
-    fn outline_lists_patch_seal_sites_in_source_order() {
-        let outline = outline(
-            "home/x",
-            b"{{#patch \"between\" after=\"A\" before=\"B\"}}text{{/patch}}\n\
-              {{#patch \"between\" after=\"B\" before=\"C\"}}{{#seal}}AAAA{{/seal}}{{/patch}}\n\
-              {{#patch \"between\" after=\"D\" before=\"E\"}}{{#seal}}{{/seal}}{{/patch}}\n",
-        )
-        .unwrap();
-        match outline {
-            Outline::Patch(sites) => {
-                assert_eq!(sites.len(), 2);
-                assert_eq!(sites[0].seal, 1);
-                assert_eq!(sites[0].body, vec![0, 0, 0]);
-                assert_eq!(sites[1].seal, 2);
-                assert!(sites[1].body.is_empty());
-                assert_eq!(sites[1].container, Container::Patch);
-            }
-            other => panic!("expected patch sites, got {other:?}"),
+    fn layout_separates_plain_text_from_a_template() {
+        for text in [&b"no tags\n"[..], &b"\xff{{x"[..], &b"\\{{x}}\n"[..]] {
+            assert!(matches!(source_layout("home/x", text).unwrap(), SourceLayout::Plain));
         }
+        assert!(matches!(source_layout("home/x", b"{{x}}\n").unwrap(), SourceLayout::Template(_)));
     }
 
     #[test]
-    fn outline_checks_structure_but_not_data() {
-        assert_eq!(outline("home/x", b"{{missing}}").unwrap(), Outline::Template);
-        assert_eq!(
-            outline("home/x", b"{{#patch \"between\" after=\"A\" before=\"B\"}}b{{/patch}}")
-                .unwrap(),
-            Outline::Patch(vec![])
-        );
+    fn layout_reads_a_whole_seal_without_opening_it() {
+        let layout = source_layout("home/x", b"{{#seal}}AAAA{{/seal}}").unwrap();
+        let sites = layout.into_seals();
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].0, SealSite { seal: 1, body: vec![0, 0, 0] });
+        assert_eq!(sites[0].1, 9..13);
+    }
+
+    #[test]
+    fn layout_lists_patch_seal_sites_in_source_order() {
+        let source = b"{{#patch \"between\" after=\"A\" before=\"B\"}}text{{/patch}}\n\
+              {{#patch \"between\" after=\"B\" before=\"C\"}}{{#seal}}AAAA{{/seal}}{{/patch}}\n\
+              {{#patch \"between\" after=\"D\" before=\"E\"}}{{#seal}}{{/seal}}{{/patch}}\n";
+        let sites = source_layout("home/x", source).unwrap().into_seals();
+        assert_eq!(sites.len(), 2);
+        assert_eq!(sites[0].0, SealSite { seal: 1, body: vec![0, 0, 0] });
+        assert_eq!(&source[sites[0].1.clone()], b"AAAA");
+        assert_eq!(sites[1].0, SealSite { seal: 2, body: vec![] });
+        assert!(source[sites[1].1.clone()].is_empty());
+    }
+
+    #[test]
+    fn layout_checks_structure_without_evaluating_data() {
+        assert!(matches!(
+            source_layout("home/x", b"{{missing}}").unwrap(),
+            SourceLayout::Template(_)
+        ));
+        let layout =
+            source_layout("home/x", b"{{#patch \"between\" after=\"A\" before=\"B\"}}b{{/patch}}")
+                .unwrap();
+        assert!(matches!(&layout, SourceLayout::Patch(_)));
+        assert!(layout.into_seals().is_empty());
     }
 
     // --- reverse encoding ----------------------------------------------------------------------

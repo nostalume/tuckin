@@ -72,50 +72,46 @@ jobs:
           sha256sum "${assets[@]}" > SHA256SUMS
           gh release create "$tag" --verify-tag --generate-notes "${assets[@]}" SHA256SUMS
 
-  scoop:
+  metadata:
     needs: publish
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: write
     concurrency:
-      group: scoop-manifest
+      group: release-metadata
       queue: max
     steps:
-      - name: Update Scoop manifest
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Update Scoop and Nix metadata
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          BUCKET_BRANCH: ${{ github.event.repository.default_branch }}
+          TARGET_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           tag=$GITHUB_REF_NAME
           [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          version=${tag#v}
-          path="repos/$GH_REPO/contents/tuckin.json"
-          current=$(gh api "$path" --method GET -f "ref=$BUCKET_BRANCH")
-          manifest=$(jq -er '.content' <<< "$current" | base64 -d | jq -e .)
-          previous=$(jq -er '.version | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' <<< "$manifest")
-          if [[ $(printf '%s\n' "$previous" "$version" | sort -V | tail -n 1) != "$version" ]]; then
-            printf 'Scoop already has %s.\n' "$previous"
-            exit 0
-          fi
-
-          url="$GITHUB_SERVER_URL/$GH_REPO/releases/download/$tag/tuckin-windows-x86_64.zip"
-          hash=$(gh api "repos/$GH_REPO/releases/tags/$tag" | jq -er --arg tag "$tag" --arg url "$url" '
-            select(.tag_name == $tag and .draft == false and .prerelease == false)
-            | .assets[]
-            | select(.browser_download_url == $url and .state == "uploaded")
-            | .digest | strings | select(test("^sha256:[0-9a-f]{64}$")) | ltrimstr("sha256:")
-          ')
-          updated=$(jq --arg version "$version" --arg url "$url" --arg hash "$hash" '
-            .version = $version | .architecture["64bit"] |= (.url = $url | .hash = $hash)
-          ' <<< "$manifest")
-          if [[ $updated == "$manifest" ]]; then
-            printf 'Scoop already has %s.\n' "$version"
-            exit 0
-          fi
-
-          content=$(printf '%s\n' "$updated" | base64 -w0)
-          gh api "$path" --method PUT -f "branch=$BUCKET_BRANCH" -f "message=Update Scoop manifest to $tag" \
-            -f "sha=$(jq -er '.sha' <<< "$current")" -f "content=$content" --jq '.commit.html_url'
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          mkdir "$stage/.github"
+          gh release download "$tag" --repo "$GH_REPO" --pattern SHA256SUMS --dir "$stage"
+          declare -A previous
+          files=(tuckin.json .github/release.json)
+          for file in "${files[@]}"; do
+            current=$(gh api "repos/$GH_REPO/contents/$file" --method GET -f "ref=$TARGET_BRANCH")
+            jq -er '.content' <<< "$current" | base64 -d > "$stage/$file"
+            previous[$file]=$(jq -er '.sha' <<< "$current")
+          done
+          python3 .github/update-release.py --root "$stage" --tag "$tag" --repository "$GH_REPO" --checksums "$stage/SHA256SUMS"
+          for file in "${files[@]}"; do
+            if [[ $(git hash-object "$stage/$file") == "${previous[$file]}" ]]; then
+              continue
+            fi
+            content=$(base64 -w0 "$stage/$file")
+            gh api "repos/$GH_REPO/contents/$file" --method PUT -f "branch=$TARGET_BRANCH" \
+              -f "message=Update $file to $tag" -f "sha=${previous[$file]}" -f "content=$content" --jq '.commit.html_url'
+          done

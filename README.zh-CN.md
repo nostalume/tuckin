@@ -28,7 +28,7 @@ tuckin --version
 
 **Linux 或 macOS 上的 Nix**
 
-Nix 默认安装校验和固定的 GitHub 发行二进制。
+Nix 默认安装校验和固定的 GitHub 发行二进制。发布完成后，Release 工作流会从同一次发行更新其[版本与校验和](.github/release.json)，与 Scoop manifest 保持一致。
 
 ```sh
 nix --extra-experimental-features 'nix-command flakes' profile add github:nostalume/tuckin

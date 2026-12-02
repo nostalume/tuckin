@@ -28,7 +28,7 @@ To upgrade, run `scoop update` and then `scoop update tuckin`. The Release workf
 
 **Nix on Linux or macOS**
 
-The default Nix package installs a checksum-pinned GitHub release binary.
+The default Nix package installs a checksum-pinned GitHub release binary. After publication, the Release workflow updates its [version and checksums](.github/release.json) from the same release as the Scoop manifest.
 
 ```sh
 nix --extra-experimental-features 'nix-command flakes' profile add github:nostalume/tuckin

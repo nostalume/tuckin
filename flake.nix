@@ -5,19 +5,7 @@
   outputs = { self, nixpkgs }:
     let
       manifest = builtins.fromTOML (builtins.readFile ./Cargo.toml);
-      release = {
-        version = "0.1.2";
-        archives = {
-          x86_64-linux = {
-            platform = "linux-x86_64";
-            hash = "sha256-ip+K88wcVTAA6q5yLVkpB9OQAv25P4BcOQ7f1WSjpEg=";
-          };
-          aarch64-darwin = {
-            platform = "macos-aarch64";
-            hash = "sha256-B/hN8ynSPGFV2VSEUqLigRwIGqdUSmu/qJZt8tqpgnE=";
-          };
-        };
-      };
+      release = builtins.fromJSON (builtins.readFile ./.github/release.json);
     in {
       packages = nixpkgs.lib.genAttrs (builtins.attrNames release.archives) (system:
         let
@@ -30,7 +18,7 @@
             pname = "tuckin-bin";
             inherit (release) version;
             src = pkgs.fetchurl {
-              url = "https://github.com/nostalume/tuckin/releases/download/v${release.version}/tuckin-${archive.platform}.tar.gz";
+              url = "https://github.com/${release.repository}/releases/download/v${release.version}/tuckin-${archive.platform}.tar.gz";
               inherit (archive) hash;
             };
             sourceRoot = ".";

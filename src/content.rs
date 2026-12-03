@@ -18,7 +18,7 @@ use handlebars::{Path, PathSeg, Template};
 
 use crate::diag::{Code, Diag, Error};
 use crate::lexical;
-use crate::patch::{Boundaries, Selector};
+use crate::patch::{Boundary, Bounds, LinePrefix, Selector};
 use crate::seal;
 
 /// The two source forms. Only a `patch` block pushes a file into patch form.
@@ -33,12 +33,22 @@ pub enum Form {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     pub index: usize,
+    pub name: Option<String>,
     pub selector: Selector,
     /// Text bytes, or the decoded ciphertext when `seal` is set.
     pub body: Vec<u8>,
     /// The 1-based source order among this entry's seals, or `None` for a text body. The marker
     /// is what keeps an unfilled seal (`body` empty) distinct from a deletion (`body` empty).
     pub seal: Option<usize>,
+}
+
+impl Block {
+    pub(crate) fn label(&self) -> String {
+        match &self.name {
+            Some(name) => format!("patch {name:?} (block {})", self.index),
+            None => format!("patch block {}", self.index),
+        }
+    }
 }
 
 /// One seal body as stored, and the container that gives it a position.
@@ -535,7 +545,6 @@ impl Capture {
 
 /// A patch declaration and the source span used when writing its body back.
 pub(crate) struct SourceBlock {
-    pub(crate) name: Option<String>,
     pub(crate) block: Block,
     pub(crate) span: Range<usize>,
     pub(crate) capture: Capture,
@@ -634,8 +643,13 @@ fn source_blocks(
                 }
             };
             Ok(SourceBlock {
-                name: spec.name,
-                block: Block { index: index + 1, selector: spec.selector, body, seal },
+                block: Block {
+                    index: index + 1,
+                    name: spec.name,
+                    selector: spec.selector,
+                    body,
+                    seal,
+                },
                 span,
                 capture: if writable {
                     Capture::Local
@@ -829,16 +843,19 @@ fn parse_patch(
             at,
             "one valid patch selector",
             current,
-            "use patch \"between\" after=... before=... or patch \"line\" prefix=... [insert_before=...]",
+            "use patch \"line\" prefix=... [insert_before=...] or patch \"range\" with after/before for text and after_line/before_line for line prefixes",
         )
     };
     let [mode] = block.params.as_slice() else {
-        return Err(invalid("patch needs a single mode: between or line"));
+        return Err(invalid("patch needs a single mode: line or range"));
     };
     let mode = literal_text(mode).ok_or_else(|| invalid("the mode must be a string literal"))?;
     let mut values = std::collections::BTreeMap::new();
     for (key, param) in &block.hash {
-        if !matches!(key.as_str(), "after" | "before" | "prefix" | "insert_before" | "name") {
+        if !matches!(
+            key.as_str(),
+            "after" | "before" | "after_line" | "before_line" | "prefix" | "insert_before" | "name"
+        ) {
             return Err(invalid(&format!("unknown patch parameter {key}")));
         }
         let value = literal_text(param)
@@ -852,32 +869,44 @@ fn parse_patch(
     }) {
         return Err(invalid("name uses ASCII letters, digits, underscores, or hyphens"));
     }
-    let within = match (values.remove("after"), values.remove("before")) {
-        (None, None) => None,
-        (Some(after), Some(before)) if after != before => Some(Boundaries { after, before }),
-        _ => return Err(invalid("after and before must be distinct and supplied together")),
+    let mut edge = |text, line| match (values.remove(text), values.remove(line)) {
+        (None, None) => Ok(None),
+        (Some(text), None) => Ok(Some(Boundary::Text(text))),
+        (None, Some(text)) => LinePrefix::new(text)
+            .map(|prefix| Some(Boundary::Line(prefix)))
+            .map_err(|reason| invalid(&format!("{line}: {reason}"))),
+        _ => Err(invalid("choose only one boundary unit on each side")),
     };
-    let line_prefix =
-        |text: &str| !text.starts_with([' ', '\t']) && crate::patch::single_line(text.as_bytes());
+    let bounds =
+        Bounds { after: edge("after", "after_line")?, before: edge("before", "before_line")? };
+    if bounds.after.is_some() && bounds.after == bounds.before {
+        return Err(invalid("after and before must be distinct"));
+    }
     let selector = match mode.as_str() {
-        "between" if values.is_empty() => {
-            within.map(Selector::Between).ok_or_else(|| invalid("between needs after and before"))
+        "range" => {
+            if !values.is_empty() {
+                return Err(invalid("range does not accept prefix or insert_before"));
+            }
+            if bounds.after.is_none() && bounds.before.is_none() {
+                return Err(invalid("range needs at least one boundary"));
+            }
+            Selector::Range(bounds)
         }
         "line" => {
-            let prefix = values
-                .remove("prefix")
-                .filter(|text| line_prefix(text))
-                .ok_or_else(|| invalid("line needs an unindented single-line prefix"))?;
-            let insert_before = values.remove("insert_before");
+            let prefix = values.remove("prefix").ok_or_else(|| invalid("line needs a prefix"))?;
+            let prefix = LinePrefix::new(prefix).map_err(invalid)?;
+            let insert_before =
+                values.remove("insert_before").map(LinePrefix::new).transpose().map_err(invalid)?;
             if insert_before.as_ref().is_some_and(|text| {
-                !line_prefix(text) || text.starts_with(&prefix) || prefix.starts_with(text)
+                text.as_str().starts_with(prefix.as_str())
+                    || prefix.as_str().starts_with(text.as_str())
             }) {
-                return Err(invalid("insert_before needs a distinct, unindented line prefix"));
+                return Err(invalid("insert_before needs a distinct line prefix"));
             }
-            Ok(Selector::Line { prefix, within, insert_before })
+            Selector::Line { prefix, bounds, insert_before }
         }
-        _ => Err(invalid("choose between or line and use its supported parameters")),
-    }?;
+        _ => return Err(invalid("choose line or range and use its supported parameters")),
+    };
     Ok((selector, name))
 }
 
@@ -1286,7 +1315,7 @@ mod tests {
         let renderer = with_data(&[("x", "X")]);
         let blocks = blocks(
             &renderer,
-            "head\n{{#patch \"between\" after=\"A\" before=\"B\"}}\nbody {{x}}\n{{/patch}}\n{{#patch \"between\" after=\"B\" before=\"C\"}}b2{{/patch}}\ntail\n",
+            "head\n{{#patch \"range\" after=\"A\" before=\"B\"}}\nbody {{x}}\n{{/patch}}\n{{#patch \"range\" after=\"B\" before=\"C\"}}b2{{/patch}}\ntail\n",
         );
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0].index, 1);
@@ -1298,22 +1327,20 @@ mod tests {
     #[test]
     fn a_tag_outside_a_patch_block_is_refused() {
         let err =
-            refused(&plain(), "{{x}}{{#patch \"between\" after=\"A\" before=\"B\"}}b{{/patch}}");
+            refused(&plain(), "{{x}}{{#patch \"range\" after=\"A\" before=\"B\"}}b{{/patch}}");
         assert!(err.to_string().contains("outside any `patch` block"));
     }
 
     #[test]
     fn indentation_before_a_standalone_close_tag_is_not_body() {
-        let blocks = blocks(
-            &plain(),
-            "{{#patch \"between\" after=\"A\" before=\"B\"}}\nbody\n  {{/patch}}\n",
-        );
+        let blocks =
+            blocks(&plain(), "{{#patch \"range\" after=\"A\" before=\"B\"}}\nbody\n  {{/patch}}\n");
         assert_eq!(blocks[0].body, b"body\n");
     }
 
     #[test]
     fn an_empty_between_body_clears_the_range() {
-        let blocks = blocks(&plain(), "{{#patch \"between\" after=\"A\" before=\"B\"}}{{/patch}}");
+        let blocks = blocks(&plain(), "{{#patch \"range\" after=\"A\" before=\"B\"}}{{/patch}}");
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].body, b"");
     }
@@ -1323,7 +1350,7 @@ mod tests {
         for source in [
             r#"{{#patch at="A" to="B" done="C"}}b{{/patch}}"#,
             r#"{{#patch after="A" before="B"}}b{{/patch}}"#,
-            r#"{{#patch "between" after="A" before="B" from="a"}}b{{/patch}}"#,
+            r#"{{#patch "range" after="A" before="B" from="a"}}b{{/patch}}"#,
         ] {
             assert_eq!(refused(&plain(), source).code(), Code::R1);
         }
@@ -1333,23 +1360,21 @@ mod tests {
     fn a_body_that_renders_empty_is_pa1() {
         let renderer = with_data(&[("x", "")]);
         let err =
-            refused(&renderer, "{{#patch \"between\" after=\"A\" before=\"B\"}}{{x}}{{/patch}}");
+            refused(&renderer, "{{#patch \"range\" after=\"A\" before=\"B\"}}{{x}}{{/patch}}");
         assert_eq!(err.code(), Code::Pa1);
         assert!(err.to_string().contains("patch block 1"));
     }
 
     #[test]
     fn a_body_that_is_only_a_newline_renders_empty_and_is_pa1() {
-        let err = refused(&plain(), "{{#patch \"between\" after=\"A\" before=\"B\"}}\n{{/patch}}");
+        let err = refused(&plain(), "{{#patch \"range\" after=\"A\" before=\"B\"}}\n{{/patch}}");
         assert_eq!(err.code(), Code::Pa1);
     }
 
     #[test]
     fn a_patch_body_may_hold_a_comment() {
-        let blocks = blocks(
-            &plain(),
-            "{{#patch \"between\" after=\"A\" before=\"B\"}}{{! note }}b{{/patch}}",
-        );
+        let blocks =
+            blocks(&plain(), "{{#patch \"range\" after=\"A\" before=\"B\"}}{{! note }}b{{/patch}}");
         assert_eq!(blocks[0].body, b"b");
     }
 
@@ -1357,7 +1382,7 @@ mod tests {
     fn a_patch_block_cannot_nest() {
         let err = refused(
             &plain(),
-            "{{#patch \"between\" after=\"A\" before=\"B\"}}{{#patch \"between\" after=\"B\" before=\"C\"}}b{{/patch}}{{/patch}}",
+            "{{#patch \"range\" after=\"A\" before=\"B\"}}{{#patch \"range\" after=\"B\" before=\"C\"}}b{{/patch}}{{/patch}}",
         );
         assert!(err.to_string().contains("cannot nest"));
     }
@@ -1429,7 +1454,7 @@ mod tests {
     fn a_patch_body_seal_carries_its_interval() {
         let blocks = blocks(
             &plain(),
-            "{{#patch \"between\" after=\"A\" before=\"B\"}}{{#seal}}AAAA{{/seal}}{{/patch}}",
+            "{{#patch \"range\" after=\"A\" before=\"B\"}}{{#seal}}AAAA{{/seal}}{{/patch}}",
         );
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].seal, Some(1));
@@ -1440,9 +1465,9 @@ mod tests {
     fn seals_are_numbered_across_blocks_and_text_bodies_have_no_marker() {
         let blocks = blocks(
             &plain(),
-            "{{#patch \"between\" after=\"A\" before=\"B\"}}{{#seal}}AAAA{{/seal}}{{/patch}}\n\
+            "{{#patch \"range\" after=\"A\" before=\"B\"}}{{#seal}}AAAA{{/seal}}{{/patch}}\n\
              {{#patch \"line\" prefix=\"C:\"}}text{{/patch}}\n\
-             {{#patch \"between\" after=\"D\" before=\"E\"}}{{#seal}}AAAA{{/seal}}{{/patch}}\n",
+             {{#patch \"range\" after=\"D\" before=\"E\"}}{{#seal}}AAAA{{/seal}}{{/patch}}\n",
         );
         assert_eq!(blocks[0].seal, Some(1));
         assert_eq!(blocks[1].seal, None);
@@ -1453,7 +1478,7 @@ mod tests {
     fn text_beside_a_patch_seal_is_r1() {
         let err = refused(
             &plain(),
-            "{{#patch \"between\" after=\"A\" before=\"B\"}}x{{#seal}}AAAA{{/seal}}{{/patch}}",
+            "{{#patch \"range\" after=\"A\" before=\"B\"}}x{{#seal}}AAAA{{/seal}}{{/patch}}",
         );
         assert!(err.to_string().contains("shares the seal"));
     }
@@ -1479,9 +1504,9 @@ mod tests {
 
     #[test]
     fn layout_lists_patch_seal_sites_in_source_order() {
-        let source = b"{{#patch \"between\" after=\"A\" before=\"B\"}}text{{/patch}}\n\
-              {{#patch \"between\" after=\"B\" before=\"C\"}}{{#seal}}AAAA{{/seal}}{{/patch}}\n\
-              {{#patch \"between\" after=\"D\" before=\"E\"}}{{#seal}}{{/seal}}{{/patch}}\n";
+        let source = b"{{#patch \"range\" after=\"A\" before=\"B\"}}text{{/patch}}\n\
+              {{#patch \"range\" after=\"B\" before=\"C\"}}{{#seal}}AAAA{{/seal}}{{/patch}}\n\
+              {{#patch \"range\" after=\"D\" before=\"E\"}}{{#seal}}{{/seal}}{{/patch}}\n";
         let sites = source_layout("home/x", source).unwrap().into_seals();
         assert_eq!(sites.len(), 2);
         assert_eq!(sites[0].0, SealSite { seal: 1, body: vec![0, 0, 0] });
@@ -1497,7 +1522,7 @@ mod tests {
             SourceLayout::Template(_)
         ));
         let layout =
-            source_layout("home/x", b"{{#patch \"between\" after=\"A\" before=\"B\"}}b{{/patch}}")
+            source_layout("home/x", b"{{#patch \"range\" after=\"A\" before=\"B\"}}b{{/patch}}")
                 .unwrap();
         assert!(matches!(&layout, SourceLayout::Patch(_)));
         assert!(layout.into_seals().is_empty());

@@ -21,6 +21,9 @@ struct Fixture {
 #[path = "../src/process.rs"]
 mod process;
 
+#[path = "cli/patches.rs"]
+mod patches;
+
 const PROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const PROCESS_OUTPUT: usize = 8 * 1024 * 1024;
 
@@ -435,7 +438,7 @@ fn absorb_replaces_only_the_literal_patch_body() {
     let f = fixture();
     let source = f.repo.path().join("home/a.txt");
     let target = f.target.path().join("a.txt");
-    let prefix = r#"{{! context}}{{#patch "between" after="token=" before="\ntimeout="}}"#;
+    let prefix = r#"{{! context}}{{#patch "range" after="token=" before="\ntimeout="}}"#;
     fs::write(&source, format!("{prefix}old{{{{/patch}}}}")).unwrap();
     fs::write(&target, b"token=old\ntimeout=2\n").unwrap();
     assert_success(tuckin(f.repo.path(), &["apply", "--no-scripts"]));
@@ -506,11 +509,11 @@ fn line_patches_replace_and_insert_without_changing_neighboring_bytes() {
 }
 
 #[test]
-fn a_between_patch_fills_an_empty_range() {
+fn a_range_patch_fills_an_empty_range() {
     let f = fixture();
     let source = f.repo.path().join("home/a.txt");
     let target = f.target.path().join("a.txt");
-    fs::write(source, r#"{{#patch "between" after="<" before=">"}}new{{/patch}}"#).unwrap();
+    fs::write(source, r#"{{#patch "range" after="<" before=">"}}new{{/patch}}"#).unwrap();
     fs::write(&target, b"other >\r\n<>").unwrap();
     assert_success(tuckin(f.repo.path(), &["apply", "--no-scripts"]));
     assert_eq!(fs::read(&target).unwrap(), b"other >\r\n<new>");
@@ -526,8 +529,8 @@ fn a_patch_cannot_recreate_another_blocks_boundaries() {
     fs::write(
         source,
         concat!(
-            r#"{{#patch "between" after="<" before=">"}}new{{/patch}}"#,
-            r#"{{#patch "between" after="[" before="]"}}<new>{{/patch}}"#,
+            r#"{{#patch "range" after="<" before=">"}}new{{/patch}}"#,
+            r#"{{#patch "range" after="[" before="]"}}<new>{{/patch}}"#,
         ),
     )
     .unwrap();
@@ -539,7 +542,7 @@ fn a_patch_cannot_recreate_another_blocks_boundaries() {
 }
 
 #[test]
-fn a_between_patch_seals_only_its_body() {
+fn a_range_patch_seals_only_its_body() {
     let f = bare_repo();
     let (_keys, identity) = f.prepare_seals();
     let identity = slash(&identity);
@@ -552,7 +555,7 @@ fn a_between_patch_seals_only_its_body() {
     let seal = fs::read_to_string(&source).unwrap();
     fs::write(
         &source,
-        format!(r#"{{{{#patch "between" after='token="' before='"'}}}}{seal}{{{{/patch}}}}"#,),
+        format!(r#"{{{{#patch "range" after='token="' before='"'}}}}{seal}{{{{/patch}}}}"#,),
     )
     .unwrap();
     fs::write(&target, b"token=\"PLACEHOLDER\"\r\nlocal=42\r\n").unwrap();
@@ -579,7 +582,7 @@ fn apply_refuses_a_patch_that_duplicates_a_retained_boundary() {
     let f = fixture();
     let source = f.repo.path().join("home/a.txt");
     let target = f.target.path().join("a.txt");
-    fs::write(source, r#"{{#patch "between" after="<" before=">"}}new>suffix{{/patch}}"#).unwrap();
+    fs::write(source, r#"{{#patch "range" after="<" before=">"}}new>suffix{{/patch}}"#).unwrap();
     fs::write(&target, b"<old>").unwrap();
     let out = tuckin(f.repo.path(), &["apply", "--no-scripts"]);
     assert_eq!(code_of(&out), "E-PA1", "{out:?}");
@@ -589,7 +592,7 @@ fn apply_refuses_a_patch_that_duplicates_a_retained_boundary() {
 #[test]
 fn apply_refuses_to_destroy_another_blocks_boundary() {
     let f = fixture();
-    f.source("home/a.txt", r#"{{#patch "between" after="<" before=">"}}new-a{{/patch}}{{#patch "between" after="old-a" before=">@"}}new-b{{/patch}}"#);
+    f.source("home/a.txt", r#"{{#patch "range" after="<" before=">"}}new-a{{/patch}}{{#patch "range" after="old-a" before=">@"}}new-b{{/patch}}"#);
     let target = f.target.path().join("a.txt");
     fs::write(&target, b"<old-a>@").unwrap();
     let out = tuckin(f.repo.path(), &["apply", "--no-scripts"]);
@@ -602,7 +605,7 @@ fn absorb_reports_a_missing_target_with_a_filled_seal() {
     let f = fixture();
     f.source(
         "home/a.txt",
-        r#"{{#patch "between" after="<" before=">"}}{{#seal}}AAAA{{/seal}}{{/patch}}"#,
+        r#"{{#patch "range" after="<" before=">"}}{{#seal}}AAAA{{/seal}}{{/patch}}"#,
     );
     let out = assert_success(tuckin(f.repo.path(), &["absorb", "home/a.txt"]));
     assert_eq!(out.stdout, b"unresealed\thome/a.txt\nupdated\t0\n");
@@ -613,7 +616,7 @@ fn absorb_checks_every_target_before_writing_any_source() {
     let f = fixture();
     let first = f.repo.path().join("home/a.txt");
     let second = f.repo.path().join("home/b.txt");
-    let source = r#"{{#patch "between" after="<" before=">"}}old{{/patch}}"#;
+    let source = r#"{{#patch "range" after="<" before=">"}}old{{/patch}}"#;
     fs::write(&first, source).unwrap();
     fs::write(&second, source).unwrap();
     f.target("a.txt", b"<changed>");
@@ -636,7 +639,8 @@ fn absorb_reseals_a_patch_with_a_new_identity_and_apply_repairs_its_mode() {
 
     let source = f.repo.path().join("home/a.txt");
     let target = f.target.path().join("a.txt");
-    let before = r#"{{#patch "between" after="token=" before="\ntimeout="}}{{#seal }}AAAA{{/seal}}{{/patch}}"#;
+    let before =
+        r#"{{#patch "range" after="token=" before="\ntimeout="}}{{#seal }}AAAA{{/seal}}{{/patch}}"#;
     fs::write(&source, before).unwrap();
     fs::write(&target, b"token=secret\ntimeout=2\n").unwrap();
     fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
@@ -647,7 +651,7 @@ fn absorb_reseals_a_patch_with_a_new_identity_and_apply_repairs_its_mode() {
     assert_eq!(out.stdout, b"rekeyed\thome/a.txt\n");
     let updated = fs::read_to_string(source).unwrap();
     assert!(
-        updated.starts_with(r#"{{#patch "between" after="token=" before="\ntimeout="}}{{#seal }}"#)
+        updated.starts_with(r#"{{#patch "range" after="token=" before="\ntimeout="}}{{#seal }}"#)
     );
     assert!(!updated.contains("secret"));
     assert_ne!(updated, before);
@@ -2287,7 +2291,7 @@ fn f3_apply_is_idempotent_for_patch_blocks() {
 #[test]
 fn f3_a_zero_length_interval_is_r1() {
     let f = fixture();
-    f.source("home/a.txt", "{{#patch \"between\" after=\"a\" before=\"a\"}}b{{/patch}}");
+    f.source("home/a.txt", "{{#patch \"range\" after=\"a\" before=\"a\"}}b{{/patch}}");
     let out = tuckin(f.repo.path(), &["apply"]);
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(code_of(&out), "E-R1", "{}", String::from_utf8_lossy(&out.stderr));
@@ -2559,7 +2563,7 @@ fn f8_every_reachable_diagnostic_family_has_a_fixture() {
     record(tuckin(render.repo.path(), &["status"]), "E-R1");
 
     let patch = fixture();
-    patch.source("home/a.txt", r#"{{#patch "between" after="<" before=">"}}new>suffix{{/patch}}"#);
+    patch.source("home/a.txt", r#"{{#patch "range" after="<" before=">"}}new>suffix{{/patch}}"#);
     patch.target("a.txt", b"<old>");
     record(tuckin(patch.repo.path(), &["apply", "--no-scripts"]), "E-PA1");
 
@@ -3560,7 +3564,7 @@ fn edit_refuses_a_symlink_left_in_place_of_the_plaintext() {
 fn edit_fills_an_unfilled_patch_seal_where_the_declaration_says() {
     let f = bare_repo();
     fs::create_dir_all(f.repo.path().join("home")).unwrap();
-    let empty = "{{#patch \"between\" after=\"A\" before=\"B\"}}{{#seal}}{{/seal}}{{/patch}}";
+    let empty = "{{#patch \"range\" after=\"A\" before=\"B\"}}{{#seal}}{{/seal}}{{/patch}}";
     f.source("home/a.txt", empty);
     f.target("a.txt", "ArestBend");
     let (keys, identity) = identity_dir();
@@ -3572,14 +3576,14 @@ fn edit_fills_an_unfilled_patch_seal_where_the_declaration_says() {
     assert_eq!(code_of(&before), "E-E1", "{}", String::from_utf8_lossy(&before.stderr));
     assert!(String::from_utf8_lossy(&before.stderr).contains("tuckin edit home/a.txt"));
 
-    let filled = "{{#patch \"between\" after=\"A\" before=\"B\"}}{{#seal}}CD{{/seal}}{{/patch}}";
+    let filled = "{{#patch \"range\" after=\"A\" before=\"B\"}}{{#seal}}CD{{/seal}}{{/patch}}";
     let (name, body) = shell::writer(filled);
     let editor = executable(keys.path(), name, body);
     assert_success(tuckin_edited(f.repo.path(), &["edit", "home/a.txt"], &envs, &editor));
 
     let source = fs::read_to_string(f.repo.path().join("home/a.txt")).unwrap();
     assert!(
-        source.starts_with("{{#patch \"between\" after=\"A\" before=\"B\"}}{{#seal}}"),
+        source.starts_with("{{#patch \"range\" after=\"A\" before=\"B\"}}{{#seal}}"),
         "{source:?}"
     );
     assert!(source.ends_with("{{/seal}}{{/patch}}"), "{source:?}");

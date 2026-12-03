@@ -4,15 +4,15 @@
 
 用一个仓库管理多台机器的 dotfiles。你可以部署整份配置，也可以只接管应用配置里的几行，并把敏感值加密后放进仓库。
 
-以下示例适用于 Tuckin 0.1.3。
+本指南对应 Tuckin 0.2.0。使用其他已安装版本时，请参考其标签下的 README。
 
-[安装](#install) · [部署第一个文件](#first) · [跨平台路径](#repository) · [标签](#templates) · [补丁](#patch) · [密封](#seals) · [脚本](#scripts)
+[安装](#install) · [部署第一个文件](#first) · [跨平台路径](#repository) · [标签](#templates) · [补丁](#patch) · [密封](#seals) · [脚本](#scripts) · [操作指南](docs/operations.zh-CN.md)
 
 <a id="install"></a>
 
 ## 安装
 
-发行包支持 Windows x64、Linux x64 和 Apple Silicon macOS。[下载 v0.1.3](https://github.com/nostalume/tuckin/releases/tag/v0.1.3) · [从源码构建](#build)
+发行包支持 Windows x64、Linux x64 和 Apple Silicon macOS。[下载 v0.2.0](https://github.com/nostalume/tuckin/releases/tag/v0.2.0) · [从源码构建](#build)
 
 **Windows 上的 Scoop**
 
@@ -43,16 +43,16 @@ nix --extra-experimental-features 'nix-command flakes' profile add 'github:nosta
 
 **安装脚本**
 
-在脚本所在目录运行对应平台的命令。脚本会校验发行包，默认将程序安装到 `~/.local/bin`。[发行版 PowerShell 脚本](https://github.com/nostalume/tuckin/releases/download/v0.1.3/install.ps1) · [发行版 shell 脚本](https://github.com/nostalume/tuckin/releases/download/v0.1.3/install.sh)
+在脚本所在目录运行对应平台的命令。脚本会校验发行包，默认将程序安装到 `~/.local/bin`。[发行版 PowerShell 脚本](https://github.com/nostalume/tuckin/releases/download/v0.2.0/install.ps1) · [发行版 shell 脚本](https://github.com/nostalume/tuckin/releases/download/v0.2.0/install.sh)
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 v0.1.3
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 v0.2.0
 ```
 
 PowerShell 脚本会把默认安装目录加入用户 PATH。重新打开终端后运行 `tuckin --version`。也可用 `& "$HOME\.local\bin\tuckin.exe" --version` 直接确认。
 
 ```sh
-sh install.sh v0.1.3
+sh install.sh v0.2.0
 export PATH="$HOME/.local/bin:$PATH"
 tuckin --version
 ```
@@ -220,6 +220,8 @@ tuckin edit tuckin.toml --seal=webdav_password
 如果 `apply` 提示会覆盖已有改动，先用 `tuckin diff --patch home/.gitconfig` 看差异。想保留本机改动，可以对支持回收的源运行 `tuckin absorb home/.gitconfig`。确定采用仓库版本时，运行 `tuckin apply --overwrite home/.gitconfig`。普通 `apply` 只列出少量已写入的路径。需要完整清单时加 `--list`，想看本次实际写入的单文件片段时加 `--patch home/.gitconfig`。
 
 用 `tuckin --help` 找命令，用 `tuckin apply --help` 查具体用法。`status` 列出计划，`diff` 查看待改项，`apply` 执行部署。`add` 将已有文件收进仓库，`edit` 用 `EDITOR` 指定的程序与参数打开源，`absorb` 将受支持的目标改动收回源。
+
+[已有文件操作指南](docs/operations.zh-CN.md)：选择保留哪份内容、回收本机修改、插入设置、共享私密值，以及恢复文件或密钥。
 
 [行为规范](docs/spec.zh-CN.md) · [架构](docs/architecture.zh-CN.md)
 

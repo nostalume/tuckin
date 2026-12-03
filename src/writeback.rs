@@ -544,7 +544,7 @@ fn collect_patch(
         || readback.iter().zip(blocks).zip(ranges).any(|((new, old), range)| {
             (matches!(old.capture, content::Capture::Local)
                 && !matches!(new.capture, content::Capture::Local))
-                || new.name != old.name
+                || new.block.name != old.block.name
                 || new.block.selector != old.block.selector
                 || new.block.seal != old.block.seal
                 || (matches!(old.capture, content::Capture::Local)

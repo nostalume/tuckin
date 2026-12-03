@@ -4,15 +4,15 @@
 
 Keep one dotfiles repository for all your machines. Tuckin can deploy a file you own, change a few lines in a file an application maintains, and keep secrets encrypted in the repository.
 
-The examples below use Tuckin 0.1.3.
+This guide describes Tuckin 0.2.0. For another installed version, use its tagged README.
 
-[Install](#install) · [Your first file](#first) · [Paths](#repository) · [Tags](#templates) · [Patches](#patch) · [Secrets](#seals) · [Scripts](#scripts)
+[Install](#install) · [Your first file](#first) · [Paths](#repository) · [Tags](#templates) · [Patches](#patch) · [Secrets](#seals) · [Scripts](#scripts) · [Workflows](docs/operations.md)
 
 <a id="install"></a>
 
 ## Install
 
-Release archives cover Windows x64, Linux x64, and Apple Silicon macOS. [Download v0.1.3](https://github.com/nostalume/tuckin/releases/tag/v0.1.3) · [Build from source](#build)
+Release archives cover Windows x64, Linux x64, and Apple Silicon macOS. [Download v0.2.0](https://github.com/nostalume/tuckin/releases/tag/v0.2.0) · [Build from source](#build)
 
 **Scoop on Windows**
 
@@ -43,16 +43,16 @@ nix --extra-experimental-features 'nix-command flakes' profile add 'github:nosta
 
 **Install script**
 
-Run the command for your platform from the directory containing the script. Each script verifies the release archive and installs into `~/.local/bin` by default. [Released PowerShell script](https://github.com/nostalume/tuckin/releases/download/v0.1.3/install.ps1) · [Released shell script](https://github.com/nostalume/tuckin/releases/download/v0.1.3/install.sh)
+Run the command for your platform from the directory containing the script. Each script verifies the release archive and installs into `~/.local/bin` by default. [Released PowerShell script](https://github.com/nostalume/tuckin/releases/download/v0.2.0/install.ps1) · [Released shell script](https://github.com/nostalume/tuckin/releases/download/v0.2.0/install.sh)
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 v0.1.3
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 v0.2.0
 ```
 
 The PowerShell script adds the default directory to your user PATH. Reopen your terminal and run `tuckin --version`. To check the installed executable directly, run `& "$HOME\.local\bin\tuckin.exe" --version`.
 
 ```sh
-sh install.sh v0.1.3
+sh install.sh v0.2.0
 export PATH="$HOME/.local/bin:$PATH"
 tuckin --version
 ```
@@ -128,7 +128,7 @@ Imagine an app owns the zoom value from the first exercise and you only want to 
 {{#patch "line" prefix="theme="}}dark{{/patch}}
 ```
 
-Run `tuckin diff --patch home/.tuckin-demo`. Switching from whole-file ownership to a patch introduces a new managed range. Confirm this first update with `tuckin apply --no-scripts --overwrite home/.tuckin-demo`. You'll see `theme=dark` in the target beside the original `zoom=125`. The app can update zoom after that, and a future apply still owns only the theme's value. If a target already has a stable `zoom=` line but might lack a theme line, add `insert_before="zoom="` to the header. For a group of lines, use a [patch between two markers](docs/spec.md#patch).
+Run `tuckin diff --patch home/.tuckin-demo`. Switching from whole-file ownership to a patch introduces a new managed range. Confirm this first update with `tuckin apply --no-scripts --overwrite home/.tuckin-demo`. You'll see `theme=dark` in the target beside the original `zoom=125`. The app can update zoom after that, and a future apply still owns only the theme's value. If a target already has a stable `zoom=` line but might lack a theme line, add `insert_before="zoom="` to the header. For a group of lines, use a [range patch between two markers](docs/spec.md#patch).
 
 <a id="seals"></a>
 
@@ -220,6 +220,8 @@ Install the script's runtime before applying: `.ps1` needs `pwsh` (PowerShell 7)
 When `apply` stops for an existing change, inspect it with `tuckin diff --patch home/.gitconfig`. To keep the local edits, run `tuckin absorb home/.gitconfig` if the source can represent them. To choose the repository copy, run `tuckin apply --overwrite home/.gitconfig`. A normal `apply` lists a few completed changes. Add `--list` to capture every changed path or `--patch home/.gitconfig` to show the actual change for that one file.
 
 Use `tuckin --help` to find commands and `tuckin apply --help` for an individual command. `status` lists planned actions, `diff` shows what needs to change, and `apply` deploys it. Use `add` to adopt an existing file, `edit` to open a source with the program and arguments in `EDITOR`, and `absorb` to collect supported target changes back into a source.
+
+[Working with existing files](docs/operations.md): choose what to keep, collect local changes, insert settings, share private values, and recover files or keys.
 
 [Behavior specification](docs/spec.md) · [Architecture](docs/architecture.md)
 

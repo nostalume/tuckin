@@ -79,7 +79,13 @@ impl Renderer {
                             (value.bytes, None)
                         }
                     };
-                    blocks.push(Block { index, selector: spec.selector, body, seal });
+                    blocks.push(Block {
+                        index,
+                        name: spec.name,
+                        selector: spec.selector,
+                        body,
+                        seal,
+                    });
                 }
                 let rendered = Rendered::Patch(blocks);
                 Ok(if private { Rendered::Private(Box::new(rendered)) } else { rendered })

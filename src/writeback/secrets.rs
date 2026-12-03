@@ -1,14 +1,15 @@
 //! Explicit seal writes resolve one value before reading supplied or deployed input.
 
+use std::borrow::Cow;
 use std::io::{self, IsTerminal, Read};
 use std::ops::Range;
 use std::path::Path;
 
 use crate::config::{CONFIG, Config};
 use crate::content::{self, SourceLayout};
-use crate::diag::{Code, Diag, Error};
+use crate::diag::Error;
 use crate::files::{open_regular, read_opened};
-use crate::patch::{self, Selector};
+use crate::patch;
 use crate::scan::{Repo, is_metadata, read_source};
 use crate::seal::{self, IdentityLocation, Recipients, Vault};
 use crate::spell;
@@ -127,20 +128,20 @@ pub(crate) fn change_seals(
         None
     };
     let value = match input {
-        SealInput::Source => read_secret(path, body.patch.and_then(|patch| patch.name.as_deref()))?,
+        SealInput::Source => {
+            read_secret(path, body.patch.and_then(|patch| patch.block.name.as_deref()))?
+        }
         SealInput::Target => {
             let repo = Repo::with_config(root, config)?;
             capture(&repo, path, &identity, &layout, body.patch.map(|patch| patch.block.index))?
         }
     };
-    if body.patch.is_some_and(|patch| matches!(patch.block.selector, Selector::Line { .. }))
-        && !patch::single_line(&value)
-    {
-        return Err(Diag::new(Code::R1, path)
-            .missing("single-line contents for the selected seal")
-            .current("the supplied body contains a line break")
-            .fix("supply one line or use a between patch")
-            .into());
+    if let Some(patch) = body.patch {
+        patch
+            .block
+            .selector
+            .prepare_body(Cow::Borrowed(&value))
+            .map_err(|reason| patch::body_error(path, &patch.block, reason))?;
     }
     let changed = if let Some(sealed) =
         seal::changed_body(path, ordinal, old.as_deref(), &value, Some(recipients))?
@@ -156,7 +157,7 @@ pub(crate) fn change_seals(
         false
     };
     let mut report = format!("{}\t{path}", if changed { "sealed" } else { "unchanged" });
-    if let Some(name) = body.patch.and_then(|patch| patch.name.as_deref()) {
+    if let Some(name) = body.patch.and_then(|patch| patch.block.name.as_deref()) {
         report.push('\t');
         report.push_str(name);
     }
@@ -171,12 +172,22 @@ fn selected_patch<'a>(
 ) -> Result<&'a content::SourceBlock, Error> {
     blocks
         .iter()
-        .find(|patch| name.map_or(blocks.len() == 1, |name| patch.name.as_deref() == Some(name)))
+        .find(|patch| {
+            name.map_or(blocks.len() == 1, |name| patch.block.name.as_deref() == Some(name))
+        })
         .ok_or_else(|| {
-            let names: Vec<_> = blocks.iter().filter_map(|patch| patch.name.as_deref()).collect();
+            let names: Vec<_> =
+                blocks.iter().filter_map(|patch| patch.block.name.as_deref()).collect();
+            let choice = if names.is_empty() {
+                "add name= to the chosen patch and use --seal=NAME".to_owned()
+            } else {
+                format!(
+                    "use --seal=NAME with {}",
+                    names.into_iter().take(6).collect::<Vec<_>>().join(", ")
+                )
+            };
             Error::bare(format!(
-                "{path}: select one patch; use --seal=NAME with {}",
-                names.join(", ")
+                "{path}: select one patch; {choice}; use edit {path} for local seals"
             ))
         })
 }

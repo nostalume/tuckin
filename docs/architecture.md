@@ -4,7 +4,7 @@
 
 ## Ownership and definitions
 
-A repository connects source spellings, definitions and machine destinations. A source owns either an entire target or ranges identified by byte locators. A definition supplies the text for those owned bytes. Local definitions live in source bodies; shared definitions live in `tuckin.toml`. Sharing changes where a value is maintained, not which files a selected apply may deploy.
+A repository connects source spellings, definitions and machine destinations. A source owns either an entire target or ranges identified by text locators. A definition supplies the text for those owned bytes. Local definitions live in source bodies; shared definitions live in `tuckin.toml`. Sharing changes where a value is maintained, not which files a selected apply may deploy.
 
 These identities serve different roles:
 
@@ -45,15 +45,20 @@ flowchart TD
 
 [Repo](../src/scan.rs) owns the root, mapping table, admitted entries and machine inputs for a command. [Spelling and mapping](../src/spell.rs) keep repository names distinct from machine paths. Placement resolves existing destination parents and rejects aliases, parent-file conflicts and reserved positions across admitted entries. Content selection narrows evaluation, while placement still uses the complete admitted layout.
 
-[Content](../src/content.rs) admits a closed Handlebars AST and classifies whole text, local seals and byte patches. Its [renderer](../src/content/render.rs) evaluates those admitted nodes directly. A `Product` carries bytes and privacy together. Concatenation, `quote` and `join` retain participating private input; `env` and `which` require public query arguments. Script admission also requires public dependencies before opening them. The output is never recursively rendered.
+[Content](../src/content.rs) admits a closed Handlebars AST and classifies whole text, local seals and text patches. Its [renderer](../src/content/render.rs) evaluates those admitted nodes directly. A `Product` carries bytes and privacy together. Concatenation, `quote` and `join` retain participating private input; `env` and `which` require public query arguments. Script admission also requires public dependencies before opening them. The output is never recursively rendered.
 
-A `Binding` describes one effective key, optional fixed text, and raw or quoted encoding. Resolving that key reaches the original data address. Its render/capture pair is deliberately partial: canonical quoted text round-trips, alternate spellings do not. `Capture::Local`, `Shared` and `Generated` give write-back the source's actual capability instead of a separate writable flag. The parser and byte locators remain shared between forward planning and reverse collection.
+Patch selectors separate ownership from boundary units. `Line` owns one suffix or a missing-line insertion; `Range` owns an interval. Each `Boundary` is exact text or a `LinePrefix`. `Bounds` resolves the left edge first and the right edge in the remaining input. One target byte view owns a lazy line index per immutable snapshot; the post-splice snapshot gets its own index.
+
+Preparation keeps each declaration with its admitted `Cow<[u8]>` body. Location requires no decryption and returns retained marker ranges plus `Existing`, `EmptyRange`, or `MissingLine`. Those states supply overwrite authority, capture capability and insertion formatting directly. Existing empty suffixes must not become missing values. Forward planning and reverse collection consume the same location; only their permitted effects differ. Body admission is shared by deployment and explicit consumer writes, while a direct data-definition edit does not scan all consumers.
+
+
+A `Binding` describes one effective key, optional fixed text, and raw or quoted encoding. Resolving that key reaches the original data address. Its render/capture pair is deliberately partial: canonical quoted text round-trips, alternate spellings do not. `Capture::Local`, `Shared` and `Generated` give write-back the source's actual capability instead of a separate writable flag. The parser and text locators remain shared between forward planning and reverse collection.
 
 `SourceLayout` carries the validated source shape, writable spans and capture capabilities; local seal positions derive from it. A known equal plaintext baseline retains ciphertext; no baseline requests fresh encryption. Source opening and target recovery determine their own baseline authority. Planning uses the renderer's vault, and conditional source publication shares one pending-write owner.
 
 [Vault and recipients](../src/seal.rs) separate opening existing ciphertext from choosing public keys for new ciphertext. Cloned vaults share one lazy identity result within a command. The renderer caches each opened shared definition by address. Unreferenced seals do not open; caches die with the command. Local seals retain their own source positions and use the same cryptographic mechanism.
 
-[The planner](../src/plan.rs) combines source results, resolved positions and opened targets. An `Item` carries candidate bytes, verdict, privacy and a publication condition. A line locator owns its suffix; a between locator owns its interval. All patch edits locate on the same target snapshot and must preserve their locators and converge on the candidate. The full observed file digest guards replacement, even when only one range is owned or overwrite was explicit.
+[The planner](../src/plan.rs) combines source results, resolved positions and opened targets. An `Item` carries candidate bytes, verdict, privacy and a publication condition. A line selector owns its suffix; a range selector owns its interval. All patch edits locate on the same target snapshot and must preserve their locators and converge on the candidate. The full observed file digest guards replacement, even when only one range is owned or overwrite was explicit.
 
 [Reports](../src/out.rs) project this plan, while [publication](../src/commit.rs) records actual outcomes. A comparison view and script cache provide no write permission. Private candidates bypass detailed previews and use private publication; actual private writes redact the summary's byte count. Debug projections omit private bytes, content fingerprints and lengths.
 
@@ -85,6 +90,7 @@ Explicit seal operations [resolve one selection](../src/writeback/secrets.rs) be
 `edit --rekey` opens and prepares the selected inventory before publishing any source. A two-stage recipient transition preserves old-key readability during its first stage and new-key readability during its second. `absorb --rekey` has a different input authority: selected deployed plaintext. It can recover reversible bindings without an old identity, but cannot invent missing plaintext or establish which conflicting consumer is newer. The [specification](spec.md#rotation) defines the exact coverage and failure rules.
 
 A file is the publication boundary. Preparation failures write no sources or targets; later publication failures retain a completed prefix. A fresh invocation starts from new observations. Content digest admission does not freeze the namespace or make multiple file writes atomic. Directory resolution, identity backup and external programs keep their own lifetimes; Tuckin does not absorb every environmental invariant into its model.
+
 
 ## State, resources, and Pulith
 

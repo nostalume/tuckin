@@ -14,6 +14,7 @@
 //! A validated source supplies both the seal and its byte span. A broken source can still be
 //! opened as text for repair.
 
+use std::borrow::Cow;
 use std::env;
 use std::ffi::OsString;
 use std::ops::Range;
@@ -198,6 +199,7 @@ impl Expansion {
         }
         let mut out = Vec::with_capacity(edited.len());
         let mut cursor = 0;
+        let mut bodies = Vec::with_capacity(spans.len());
         for (index, span) in spans.iter().enumerate() {
             out.extend_from_slice(&edited[cursor..span.start]);
             cursor = span.end;
@@ -213,27 +215,36 @@ impl Expansion {
             } else {
                 out.extend_from_slice(&source[self.bodies[index].1.clone()]);
             }
+            bodies.push(body);
         }
         out.extend_from_slice(tail(
             source,
             self.bodies.last().map(|(_, span)| span),
             &edited[cursor..],
         ));
-        if !self.keeps_shape(name, &out) {
+        let layout = content::source_layout(name, &out).map_err(|_| edited_seals(name))?;
+        if matches!(&layout, SourceLayout::Sealed(..)) != self.whole {
+            return Err(edited_seals(name));
+        }
+        let count = match &layout {
+            SourceLayout::Sealed(..) => 1,
+            SourceLayout::Patch(blocks) => {
+                for patch in blocks {
+                    if let Some(ordinal) = patch.block.seal {
+                        let body = bodies.get(ordinal - 1).ok_or_else(|| edited_seals(name))?;
+                        patch.block.selector.prepare_body(Cow::Borrowed(body)).map_err(
+                            |reason| crate::patch::body_error(name, &patch.block, reason),
+                        )?;
+                    }
+                }
+                blocks.iter().filter(|patch| patch.block.seal.is_some()).count()
+            }
+            _ => 0,
+        };
+        if count != self.bodies.len() {
             return Err(edited_seals(name));
         }
         Ok(out)
-    }
-
-    /// The collapsed bytes must still be the same kind of source: one whole-file seal, or the same
-    /// number of patch seals. Anything else means the editor changed the container, and writing it
-    /// would put a source in the repository that no later command can read as the entry it was.
-    /// A broken layout answers `false` rather than its own diagnostic: the source is not the one
-    /// this run was handed, and `E-R1` belongs to the repository file, not to the temporary copy.
-    fn keeps_shape(&self, name: &str, bytes: &[u8]) -> bool {
-        let Ok(layout) = content::source_layout(name, bytes) else { return false };
-        matches!(&layout, SourceLayout::Sealed(..)) == self.whole
-            && layout.into_seals().len() == self.bodies.len()
     }
 }
 

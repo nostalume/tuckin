@@ -111,6 +111,8 @@ enum CliCmd {
             "in a source or a data key in tuckin.toml. Simple references route to the actual\n",
             "definition. Input is the value before quote or fixed prefixes: nonempty hidden\n",
             "terminal input or raw stdin. Updating a filled seal needs its old identity.\n",
+            "For multiline local seals, use ordinary edit or pipe exact bytes, including\n",
+            "any final newline the patch needs. Shared references stay as references in the editor.\n",
             "\n",
             "--rekey alone preserves plaintext and encrypts it for the configured recipients.\n",
             "Omit PATH to include all seals: data layers, ignored sources and native archives.\n",

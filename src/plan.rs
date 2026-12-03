@@ -2,6 +2,7 @@
 //!
 //! One verdict determines what to report and which publication condition to use.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
@@ -14,7 +15,7 @@ use crate::content::{self, Form, Rendered, SealSite};
 use crate::data::Data;
 use crate::diag::{Code, Diag, Error};
 use crate::files::{bare_io, open_regular, read_opened, read_regular};
-use crate::patch::{self, Payload};
+use crate::patch;
 use crate::scan::{Entry, Placements, Repo, check_source_parent};
 use crate::seal::{self, IdentityLocation, Vault};
 use crate::spell::{self, SlashText};
@@ -447,7 +448,7 @@ pub(crate) fn undeclared(
 /// the source and impossible to deploy: it has no bytes to compare and no bytes to write.
 fn open_site(spell: &str, site: &SealSite, vault: &Vault) -> Result<Vec<u8>, Diag> {
     if site.body.is_empty() {
-        return Err(unfilled_seal(spell, site.seal));
+        return Err(unfilled_seal(spell, site.seal, None));
     }
     vault.unseal(&site.body).map_err(|failure| failure.diag(spell, site.seal))
 }
@@ -458,24 +459,30 @@ fn open_block<'a>(
     spell: &str,
     block: &'a content::Block,
     vault: &Vault,
-) -> Result<Payload<'a>, Diag> {
+) -> Result<Cow<'a, [u8]>, Diag> {
     let Some(ordinal) = block.seal else {
-        return Ok(Payload::Source(block.body.as_slice()));
+        return Ok(Cow::Borrowed(block.body.as_slice()));
     };
     if block.body.is_empty() {
-        return Err(unfilled_seal(spell, ordinal));
+        return Err(unfilled_seal(spell, ordinal, Some(block)));
     }
-    vault.unseal(&block.body).map(Payload::Opened).map_err(|failure| failure.diag(spell, ordinal))
+    vault.unseal(&block.body).map(Cow::Owned).map_err(|failure| failure.diag(spell, ordinal))
 }
 
 /// `E-E1` for a seal whose body is still the empty placeholder. The fix is the command
 /// that fills it, spelled so it can be pasted as it stands.
-fn unfilled_seal(spell: &str, seal: usize) -> Diag {
+fn unfilled_seal(spell: &str, seal: usize, block: Option<&content::Block>) -> Diag {
     Diag::new(Code::E1, spell)
         .missing(format!("bytes in the body of seal {seal}"))
         .current("the source holds `{{#seal}}{{/seal}}`")
         .why("an empty body has no plaintext to compare, and nothing to write")
-        .fix(format!("run `tuckin edit {spell} --seal` and select the body"))
+        .fix(match block {
+            Some(block) => match &block.name {
+                Some(name) => format!("run `tuckin edit {spell} --seal={name}` to fill this value"),
+                None => format!("run `tuckin edit {spell}` to fill local seals in a protected editor, or name the patch and use --seal=NAME"),
+            },
+            None => format!("run `tuckin edit {spell} --seal` to fill this value"),
+        })
 }
 
 /// A sealed target requires owner-only publication at its destination.
@@ -892,7 +899,7 @@ mod tests {
         let (_identity, vault, recipients) = sealed_vault();
         let body = recipients.seal(b"K: new\n").unwrap();
         let source = format!(
-            "{{{{#patch \"between\" after=\"H:\\n\" before=\"V: end\\n\"}}}}{{{{#seal}}}}{body}{{{{/seal}}}}{{{{/patch}}}}"
+            "{{{{#patch \"range\" after=\"H:\\n\" before=\"V: end\\n\"}}}}{{{{#seal}}}}{body}{{{{/seal}}}}{{{{/patch}}}}"
         );
         let f = fixture_with("", &[("home/a.txt", &source)]);
         fs::write(f.target.path().join("a.txt"), "H:\nK: old\nV: end\n").unwrap();

@@ -1,49 +1,263 @@
 //! A patch locates owned bytes in the original target and supplies their desired contents.
 //! All edits are planned before one splice. Applying the result again must require no edits.
 
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::ops::Range;
 
 use crate::content::Block;
 use crate::diag::{Code, Diag, Error};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Boundaries {
-    pub after: String,
-    pub before: String,
+pub struct LinePrefix(String);
+
+impl LinePrefix {
+    pub fn new(text: String) -> Result<Self, &'static str> {
+        if text.is_empty() || text.starts_with([' ', '\t']) || !single_line(text.as_bytes()) {
+            return Err("a line prefix must be nonempty, unindented and contain no CR or LF");
+        }
+        Ok(Self(text))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Boundary {
+    Text(String),
+    Line(LinePrefix),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Bounds {
+    pub after: Option<Boundary>,
+    pub before: Option<Boundary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Selector {
-    Between(Boundaries),
-    Line { prefix: String, within: Option<Boundaries>, insert_before: Option<String> },
+    Range(Bounds),
+    Line { prefix: LinePrefix, bounds: Bounds, insert_before: Option<LinePrefix> },
 }
 
-/// Text from the renderer or plaintext opened once by the caller.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Payload<'a> {
-    Source(&'a [u8]),
-    Opened(Vec<u8>),
-}
-
-impl Payload<'_> {
-    fn bytes(&self) -> &[u8] {
+impl Selector {
+    /// The selected body must preserve its line shape without changing literal bytes.
+    pub(crate) fn prepare_body<'a>(
+        &self,
+        body: Cow<'a, [u8]>,
+    ) -> Result<Cow<'a, [u8]>, &'static str> {
         match self {
-            Self::Source(bytes) => bytes,
-            Self::Opened(bytes) => bytes,
+            Self::Line { .. } if !single_line(&body) => {
+                return Err(
+                    "a line body cannot contain CR or LF; use a range patch for multiline text",
+                );
+            }
+            Self::Range(Bounds { after, before: Some(Boundary::Line(_)) }) => {
+                let starts_line = match after {
+                    None | Some(Boundary::Line(_)) => true,
+                    Some(Boundary::Text(text)) => text.ends_with('\n'),
+                };
+                if !body.ends_with(b"\n") && (!body.is_empty() || !starts_line) {
+                    return Err(
+                        "the body before before_line must end with LF; an empty body also needs a left boundary at a line start",
+                    );
+                }
+            }
+            _ => {}
+        }
+        Ok(body)
+    }
+}
+
+struct Target<'a> {
+    bytes: &'a [u8],
+    starts: OnceCell<Vec<usize>>,
+}
+
+impl<'a> Target<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, starts: OnceCell::new() }
+    }
+
+    fn starts(&self) -> &[usize] {
+        self.starts.get_or_init(|| {
+            std::iter::once(0)
+                .chain(
+                    self.bytes.iter().enumerate().filter(|&(_, &b)| b == b'\n').map(|(i, _)| i + 1),
+                )
+                .collect()
+        })
+    }
+
+    fn line(&self, index: usize) -> Line<'a> {
+        let start = self.starts()[index];
+        let end = self.starts().get(index + 1).copied().unwrap_or(self.bytes.len());
+        let raw = &self.bytes[start..end];
+        let text = raw.strip_suffix(b"\r\n").or_else(|| raw.strip_suffix(b"\n")).unwrap_or(raw);
+        let indent = text.iter().take_while(|&&b| matches!(b, b' ' | b'\t')).count();
+        Line { start, raw, text, indent }
+    }
+
+    fn boundary(
+        &self,
+        spell: &str,
+        block: &Block,
+        boundary: &Boundary,
+        after: bool,
+        low: usize,
+        guards: &mut Vec<Range<usize>>,
+    ) -> Result<usize, Diag> {
+        let side = if after { "after" } else { "before" };
+        match boundary {
+            Boundary::Text(text) => {
+                let needle = text.as_bytes();
+                let mut hits = self.bytes[low..]
+                    .windows(needle.len())
+                    .enumerate()
+                    .filter(|&(_, part)| part[0] == needle[0] && part == needle);
+                let range = match (hits.next(), hits.next()) {
+                    (Some((i, _)), None) => low + i..low + i + needle.len(),
+                    (None, _) => {
+                        return Err(location_error(
+                            spell,
+                            block,
+                            &format!("no {side} boundary matches"),
+                        ));
+                    }
+                    _ => {
+                        return Err(location_error(
+                            spell,
+                            block,
+                            &format!("more than one {side} boundary matches"),
+                        ));
+                    }
+                };
+                let position = if after { range.end } else { range.start };
+                guards.push(range);
+                Ok(position)
+            }
+            Boundary::Line(prefix) => {
+                let first = self.starts().partition_point(|&pos| pos < low);
+                let mut found = None;
+                for index in first..self.starts().len() {
+                    let line = self.line(index);
+                    if line.text[line.indent..].starts_with(prefix.as_str().as_bytes()) {
+                        if let Some(previous) = found {
+                            return Err(location_error(
+                                spell,
+                                block,
+                                &format!(
+                                    "{side}_line matches lines {} and {}",
+                                    previous + 1,
+                                    index + 1,
+                                ),
+                            ));
+                        }
+                        found = Some(index);
+                    }
+                }
+                let index = found.ok_or_else(|| {
+                    location_error(spell, block, &format!("no {side}_line boundary matches"))
+                })?;
+                let line = self.line(index);
+                let prefix_start = line.start + line.indent;
+                guards.push(prefix_start..prefix_start + prefix.as_str().len());
+                if after {
+                    if line.ending().is_empty() {
+                        return Err(location_error(
+                            spell,
+                            block,
+                            "after_line needs a line ending; add one after the marker",
+                        ));
+                    }
+                    guards.push(line.start + line.text.len()..line.start + line.raw.len());
+                }
+                Ok(line.start + if after { line.raw.len() } else { 0 })
+            }
+        }
+    }
+
+    fn bounds(
+        &self,
+        spell: &str,
+        block: &Block,
+        bounds: &Bounds,
+    ) -> Result<(Range<usize>, Vec<Range<usize>>), Diag> {
+        let mut guards = Vec::with_capacity(4);
+        let start = match &bounds.after {
+            Some(edge) => self.boundary(spell, block, edge, true, 0, &mut guards)?,
+            None => 0,
+        };
+        let end = match &bounds.before {
+            Some(edge) => self.boundary(spell, block, edge, false, start, &mut guards)?,
+            None => self.bytes.len(),
+        };
+        Ok((start..end, guards))
+    }
+}
+
+struct Line<'a> {
+    start: usize,
+    raw: &'a [u8],
+    text: &'a [u8],
+    indent: usize,
+}
+
+impl<'a> Line<'a> {
+    fn ending(&self) -> &'a [u8] {
+        &self.raw[self.text.len()..]
+    }
+}
+
+enum Site<'a> {
+    Existing(Range<usize>),
+    EmptyRange(usize),
+    MissingLine { at: usize, indent: &'a [u8], prefix: &'a [u8], ending: &'a [u8] },
+}
+
+impl Site<'_> {
+    fn range(&self) -> Range<usize> {
+        match self {
+            Self::Existing(range) => range.clone(),
+            Self::EmptyRange(at) | Self::MissingLine { at, .. } => *at..*at,
+        }
+    }
+
+    fn overwrite_basis<'a>(&self, target: &'a [u8]) -> Option<&'a [u8]> {
+        match self {
+            Self::Existing(range) => Some(&target[range.clone()]),
+            _ => None,
+        }
+    }
+
+    fn capture<'a>(&self, target: &'a [u8]) -> Option<&'a [u8]> {
+        match self {
+            Self::MissingLine { .. } => None,
+            _ => Some(&target[self.range()]),
+        }
+    }
+
+    fn append(&self, body: &[u8], out: &mut Vec<u8>) {
+        if let Self::MissingLine { indent, prefix, ending, .. } = self {
+            for bytes in [*indent, *prefix, body, *ending] {
+                out.extend_from_slice(bytes);
+            }
+        } else {
+            out.extend_from_slice(body);
         }
     }
 }
 
 struct Location<'a> {
-    range: Range<usize>,
+    site: Site<'a>,
     guards: Vec<Range<usize>>,
-    insertion: Option<Insertion<'a>>,
 }
 
-struct Insertion<'a> {
-    indent: &'a [u8],
-    prefix: &'a [u8],
-    ending: &'a [u8],
+struct PreparedPatch<'a> {
+    block: &'a Block,
+    body: Cow<'a, [u8]>,
 }
 
 struct Edit<'a> {
@@ -56,42 +270,31 @@ pub(crate) fn patched_bytes<'a>(
     spell: &str,
     blocks: &'a [Block],
     target: &[u8],
-    mut open: impl FnMut(&'a Block) -> Result<Payload<'a>, Diag>,
+    mut open: impl FnMut(&'a Block) -> Result<Cow<'a, [u8]>, Diag>,
     mut compare: impl FnMut(&Block, Option<&[u8]>, &[u8]),
 ) -> Result<Vec<u8>, Error> {
-    let mut bodies = Vec::with_capacity(blocks.len());
+    let mut prepared = Vec::with_capacity(blocks.len());
     let mut errors = Vec::new();
     for block in blocks {
-        match open(block) {
-            Ok(body) if is_line(block) && !single_line(body.bytes()) => {
-                errors.push(
-                    Diag::new(Code::R1, spell)
-                        .missing(format!("single-line contents for block {}", block.index))
-                        .current("the rendered line suffix contains a line break")
-                        .why("a line patch owns only one physical line")
-                        .fix("use between for a multiline body"),
-                );
-            }
-            Ok(body) => bodies.push(body),
+        match open(block).and_then(|body| {
+            block.selector.prepare_body(body).map_err(|reason| body_error(spell, block, reason))
+        }) {
+            Ok(body) => prepared.push(PreparedPatch { block, body }),
             Err(error) => errors.push(error),
         }
     }
     if !errors.is_empty() {
         return Err(Error::collected(errors));
     }
-    let edits = plan_edits(spell, blocks, &bodies, target)?;
+    let edits = plan_edits(spell, &prepared, &Target::new(target))?;
     for edit in &edits {
-        let range = &edit.location.range;
-        let inserts = edit.location.insertion.is_some()
-            || (matches!(edit.block.selector, Selector::Between(_)) && range.is_empty());
-        let current = (!inserts).then(|| &target[range.clone()]);
-        compare(edit.block, current, edit.body);
+        compare(edit.block, edit.location.site.overwrite_basis(target), edit.body);
     }
     if edits.iter().all(|edit| !edit.changes(target)) {
         return Ok(target.to_vec());
     }
     let expected = splice_edits(&edits, target);
-    let next = plan_edits(spell, blocks, &bodies, &expected)?;
+    let next = plan_edits(spell, &prepared, &Target::new(&expected))?;
     if let Some(edit) = next.iter().find(|edit| edit.changes(&expected)) {
         return Err(location_error(spell, edit.block, "the output requires another edit").into());
     }
@@ -100,22 +303,16 @@ pub(crate) fn patched_bytes<'a>(
 
 fn plan_edits<'a>(
     spell: &str,
-    blocks: &'a [Block],
-    bodies: &'a [Payload<'_>],
-    target: &'a [u8],
+    prepared: &'a [PreparedPatch<'_>],
+    target: &Target<'a>,
 ) -> Result<Vec<Edit<'a>>, Error> {
-    let starts = line_starts(blocks.iter(), target);
     let mut errors = Vec::new();
-    let mut edits = Vec::with_capacity(blocks.len());
-    for (block, body) in blocks.iter().zip(bodies) {
-        let location = match locate_patch(spell, block, target, &starts, true) {
-            Ok(location) => location,
-            Err(error) => {
-                errors.push(error);
-                continue;
-            }
-        };
-        edits.push(Edit { block, location, body: body.bytes() });
+    let mut edits = Vec::with_capacity(prepared.len());
+    for patch in prepared {
+        match locate_patch(spell, patch.block, target) {
+            Ok(location) => edits.push(Edit { block: patch.block, location, body: &patch.body }),
+            Err(error) => errors.push(error),
+        }
     }
     if !errors.is_empty() {
         return Err(Error::collected(errors));
@@ -127,183 +324,144 @@ fn plan_edits<'a>(
 /// Both deployment and collection use the same locator. Collection needs existing bytes.
 pub(crate) fn collect_ranges<'a>(
     spell: &str,
-    blocks: impl Iterator<Item = &'a Block> + Clone,
+    blocks: impl Iterator<Item = &'a Block>,
     target: &[u8],
     selected: &[usize],
 ) -> Result<Vec<Range<usize>>, Diag> {
-    let starts = line_starts(blocks.clone(), target);
+    let input = Target::new(target);
     let mut edits = blocks
         .map(|block| {
-            let may_insert = !selected.is_empty() && !selected.contains(&block.index);
-            let location = locate_patch(spell, block, target, &starts, may_insert)?;
+            let location = locate_patch(spell, block, &input)?;
+            if (selected.is_empty() || selected.contains(&block.index))
+                && location.site.capture(target).is_none()
+            {
+                return Err(location_error(
+                    spell,
+                    block,
+                    "the selected line is missing; apply to insert it before collecting",
+                ));
+            }
             Ok(Edit { block, location, body: &[] })
         })
         .collect::<Result<Vec<_>, Diag>>()?;
     check_edits(spell, &mut edits)?;
     edits.sort_unstable_by_key(|edit| edit.block.index);
-    Ok(edits.into_iter().map(|edit| edit.location.range).collect())
-}
-
-fn is_line(block: &Block) -> bool {
-    matches!(block.selector, Selector::Line { .. })
+    Ok(edits.into_iter().map(|edit| edit.location.site.range()).collect())
 }
 
 pub(crate) fn single_line(bytes: &[u8]) -> bool {
     !bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n'))
 }
 
-fn line_starts<'a>(mut blocks: impl Iterator<Item = &'a Block>, target: &[u8]) -> Vec<usize> {
-    if !blocks.any(is_line) {
-        return Vec::new();
-    }
-    std::iter::once(0)
-        .chain(target.iter().enumerate().filter(|&(_, &byte)| byte == b'\n').map(|(i, _)| i + 1))
-        .collect()
-}
-
 fn locate_patch<'a>(
     spell: &str,
     block: &'a Block,
-    target: &'a [u8],
-    starts: &[usize],
-    may_insert: bool,
+    target: &Target<'a>,
 ) -> Result<Location<'a>, Diag> {
-    match &block.selector {
-        Selector::Between(boundaries) => {
-            let (range, guards) = locate_between(spell, block, target, boundaries)?;
-            Ok(Location { range, guards, insertion: None })
-        }
-        Selector::Line { prefix, within, insert_before } => {
-            let (scope, mut guards) = if let Some(boundaries) = within {
-                let (scope, guards) = locate_between(spell, block, target, boundaries)?;
-                if starts.binary_search(&scope.start).is_err()
-                    || (scope.end != target.len() && starts.binary_search(&scope.end).is_err())
-                {
-                    return Err(location_error(
-                        spell,
-                        block,
-                        "line scope must contain whole lines",
-                    ));
-                }
-                (scope, guards)
+    let (scope, mut guards) = match &block.selector {
+        Selector::Range(bounds) => {
+            let (range, guards) = target.bounds(spell, block, bounds)?;
+            let site = if range.is_empty() {
+                Site::EmptyRange(range.start)
             } else {
-                (0..target.len(), Vec::new())
+                Site::Existing(range)
             };
-            let prefix = prefix.as_bytes();
-            let first = starts.partition_point(|&pos| pos < scope.start);
-            let last = starts.partition_point(|&pos| pos < scope.end);
-            let mut found = None;
-            let mut anchor = None;
-            let mut ambiguous_anchor = false;
-            let mut other_spelling = false;
-            for index in first..last {
-                let start = starts[index];
-                let end = starts.get(index + 1).copied().unwrap_or(target.len());
-                let raw = &target[start..end];
-                let text =
-                    raw.strip_suffix(b"\r\n").or_else(|| raw.strip_suffix(b"\n")).unwrap_or(raw);
-                let n = text.iter().take_while(|&&byte| matches!(byte, b' ' | b'\t')).count();
-                let rest = &text[n..];
-                if rest.starts_with(prefix) {
-                    let at = start + n + prefix.len();
-                    if found.replace((at..start + text.len(), start..at)).is_some() {
-                        return Err(location_error(
-                            spell,
-                            block,
-                            "more than one line starts with the prefix",
-                        ));
-                    }
-                } else if rest.windows(prefix.len()).any(|part| part == prefix) {
-                    other_spelling = true;
-                }
-                if may_insert
-                    && insert_before
-                        .as_ref()
-                        .is_some_and(|before| rest.starts_with(before.as_bytes()))
-                {
-                    ambiguous_anchor |= anchor.replace((start, n, text.len(), raw)).is_some();
-                }
-            }
-            if let Some((range, prefix_range)) = found {
-                guards.push(prefix_range);
-                return Ok(Location { range, guards, insertion: None });
-            }
-            if other_spelling {
+            return Ok(Location { site, guards });
+        }
+        Selector::Line { bounds, .. } => target.bounds(spell, block, bounds)?,
+    };
+    if target.starts().binary_search(&scope.start).is_err()
+        || (scope.end != target.bytes.len() && target.starts().binary_search(&scope.end).is_err())
+    {
+        return Err(location_error(
+            spell,
+            block,
+            "line scope must contain whole lines; use after_line and before_line",
+        ));
+    }
+    let Selector::Line { prefix, insert_before, .. } = &block.selector else { unreachable!() };
+    let prefix = prefix.as_str().as_bytes();
+    let first = target.starts().partition_point(|&pos| pos < scope.start);
+    let last = target.starts().partition_point(|&pos| pos < scope.end);
+    let mut found = None;
+    let mut anchor = None;
+    let mut ambiguous_anchor = false;
+    let mut other_spelling = false;
+    for index in first..last {
+        let line = target.line(index);
+        let rest = &line.text[line.indent..];
+        if rest.starts_with(prefix) {
+            if found.replace(index).is_some() {
                 return Err(location_error(
                     spell,
                     block,
-                    "the prefix occurs inside a line instead of at its start",
+                    "more than one line starts with the prefix",
                 ));
             }
-            let Some((start, indent, text, raw)) = anchor.filter(|_| !ambiguous_anchor) else {
-                return Err(location_error(
-                    spell,
-                    block,
-                    if ambiguous_anchor {
-                        "the insertion anchor matches more than one line"
-                    } else {
-                        "the line is missing and there is no matching insertion anchor"
-                    },
-                ));
-            };
-            let ending = &raw[text..];
-            let ending = if ending.is_empty() {
-                starts.get(1).map_or(b"\n".as_slice(), |end| {
-                    if target[..*end].ends_with(b"\r\n") { b"\r\n" } else { b"\n" }
-                })
-            } else {
-                ending
-            };
-            let anchor_len = insert_before.as_ref().expect("an anchor was found").len();
-            guards.push(start..start + indent + anchor_len);
-            Ok(Location {
-                range: start..start,
-                guards,
-                insertion: Some(Insertion { indent: &raw[..indent], prefix, ending }),
-            })
+        } else if rest.windows(prefix.len()).any(|part| part == prefix) {
+            other_spelling = true;
+        }
+        if insert_before.as_ref().is_some_and(|before| rest.starts_with(before.as_str().as_bytes()))
+        {
+            ambiguous_anchor |= anchor.replace(index).is_some();
         }
     }
-}
-
-fn locate_between(
-    spell: &str,
-    block: &Block,
-    target: &[u8],
-    bounds: &Boundaries,
-) -> Result<(Range<usize>, Vec<Range<usize>>), Diag> {
-    let left = unique_boundary(spell, block, target, &bounds.after, "after")?;
-    let right = unique_boundary(spell, block, &target[left.end..], &bounds.before, "before")?;
-    let right = left.end + right.start..left.end + right.end;
-    Ok((left.end..right.start, vec![left, right]))
-}
-
-fn unique_boundary(
-    spell: &str,
-    block: &Block,
-    target: &[u8],
-    needle: &str,
-    name: &str,
-) -> Result<Range<usize>, Diag> {
-    let mut matches =
-        target.windows(needle.len()).enumerate().filter(|&(_, w)| w == needle.as_bytes());
-    match (matches.next(), matches.next()) {
-        (Some((i, _)), None) => Ok(i..i + needle.len()),
-        (None, _) => Err(location_error(spell, block, &format!("no {name} boundary matches"))),
-        _ => Err(location_error(spell, block, &format!("more than one {name} boundary matches"))),
+    if let Some(index) = found {
+        let line = target.line(index);
+        let at = line.start + line.indent + prefix.len();
+        guards.push(line.start..at);
+        return Ok(Location { site: Site::Existing(at..line.start + line.text.len()), guards });
     }
+    if other_spelling {
+        return Err(location_error(
+            spell,
+            block,
+            "the prefix occurs inside a line instead of at its start",
+        ));
+    }
+    let index = anchor.filter(|_| !ambiguous_anchor).ok_or_else(|| {
+        location_error(
+            spell,
+            block,
+            if ambiguous_anchor {
+                "the insertion anchor matches more than one line"
+            } else {
+                "the line is missing and there is no matching insertion anchor"
+            },
+        )
+    })?;
+    let line = target.line(index);
+    let ending = if line.ending().is_empty() {
+        if target.line(0).ending() == b"\r\n" { b"\r\n".as_slice() } else { b"\n".as_slice() }
+    } else {
+        line.ending()
+    };
+    let anchor_len = insert_before.as_ref().expect("an anchor was found").as_str().len();
+    guards.push(line.start..line.start + line.indent + anchor_len);
+    Ok(Location {
+        site: Site::MissingLine {
+            at: line.start,
+            indent: &line.raw[..line.indent],
+            prefix,
+            ending,
+        },
+        guards,
+    })
 }
 
 fn check_edits(spell: &str, edits: &mut [Edit<'_>]) -> Result<(), Diag> {
     edits.sort_unstable_by_key(|edit| {
-        let range = &edit.location.range;
+        let range = edit.location.site.range();
         (range.start, range.end, edit.block.index)
     });
     for pair in edits.windows(2) {
         let [a, b] = pair else { unreachable!() };
-        let left = &a.location.range;
-        let right = &b.location.range;
+        let left = a.location.site.range();
+        let right = b.location.site.range();
         if right.start < left.end
-            || (left == right && (a.location.insertion.is_none() || b.location.insertion.is_none()))
+            || (left == right
+                && (!matches!(a.location.site, Site::MissingLine { .. })
+                    || !matches!(b.location.site, Site::MissingLine { .. })))
         {
             return Err(location_error(
                 spell,
@@ -314,11 +472,12 @@ fn check_edits(spell: &str, edits: &mut [Edit<'_>]) -> Result<(), Diag> {
     }
     for edit in edits.iter() {
         for guard in &edit.location.guards {
-            let index = edits.partition_point(|other| other.location.range.end <= guard.start);
+            let index =
+                edits.partition_point(|other| other.location.site.range().end <= guard.start);
             if edits[index..]
                 .iter()
-                .take_while(|other| other.location.range.start < guard.end)
-                .any(|other| affects(&other.location.range, guard))
+                .take_while(|other| other.location.site.range().start < guard.end)
+                .any(|other| affects(&other.location.site.range(), guard))
             {
                 return Err(location_error(
                     spell,
@@ -341,7 +500,8 @@ fn affects(edit: &Range<usize>, guard: &Range<usize>) -> bool {
 
 impl Edit<'_> {
     fn changes(&self, target: &[u8]) -> bool {
-        self.location.insertion.is_some() || target[self.location.range.clone()] != *self.body
+        matches!(self.location.site, Site::MissingLine { .. })
+            || target[self.location.site.range()] != *self.body
     }
 }
 
@@ -349,25 +509,26 @@ fn splice_edits(edits: &[Edit<'_>], target: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(target.len());
     let mut cursor = 0;
     for edit in edits {
-        let range = &edit.location.range;
+        let range = edit.location.site.range();
         out.extend_from_slice(&target[cursor..range.start]);
-        match &edit.location.insertion {
-            Some(at) => {
-                for bytes in [at.indent, at.prefix, edit.body, at.ending] {
-                    out.extend_from_slice(bytes);
-                }
-            }
-            None => out.extend_from_slice(edit.body),
-        }
+        edit.location.site.append(edit.body, &mut out);
         cursor = range.end;
     }
     out.extend_from_slice(&target[cursor..]);
     out
 }
 
+pub(crate) fn body_error(spell: &str, block: &Block, reason: &str) -> Diag {
+    Diag::new(Code::R1, spell)
+        .missing(format!("a representable body for {}", block.label()))
+        .current(reason)
+        .why("the replacement must preserve its selected line boundaries")
+        .fix("use a range for multiline text; keep a final newline before a before_line marker")
+}
+
 fn location_error(spell: &str, block: &Block, current: &str) -> Diag {
     Diag::new(Code::Pa1, spell)
-        .missing(format!("one stable location for patch block {}", block.index))
+        .missing(format!("one stable location for {}", block.label()))
         .current(current)
         .why("the complete edit must stay within a uniquely identified part of the target")
         .fix("use unique boundaries or a distinct line prefix within a narrower scope")
@@ -379,4 +540,211 @@ pub(crate) fn missing_target(spell: &str, target: &str, _: &[Block]) -> Diag {
         .current(format!("{target} does not exist"))
         .why("patches edit an existing text layout")
         .fix("create the initial target file before applying its patches")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::content::{SourceLayout, source_layout};
+
+    fn blocks(source: &str) -> Vec<Block> {
+        let SourceLayout::Patch(blocks) = source_layout("home/a", source.as_bytes()).unwrap()
+        else {
+            panic!("expected patches");
+        };
+        blocks.into_iter().map(|patch| patch.block).collect()
+    }
+
+    fn apply(blocks: &[Block], target: &[u8]) -> Result<Vec<u8>, Error> {
+        patched_bytes(
+            "home/a",
+            blocks,
+            target,
+            |block| Ok(Cow::Borrowed(&block.body)),
+            |_, _, _| {},
+        )
+    }
+
+    fn diagnostic(error: Error) -> Diag {
+        let mut errors = error.into_diags().unwrap();
+        assert_eq!(errors.len(), 1);
+        errors.pop().unwrap()
+    }
+
+    #[test]
+    fn range_bodies_preserve_mixed_boundaries_across_line_layouts() {
+        let mut accepted = 0;
+        let mut refused = 0;
+        for ending in ["\n", "\r\n"] {
+            for indent in ["", " ", "\t", " \t "] {
+                let target = format!("BEGIN{ending}{indent}AoldZ{ending}END{ending}");
+                let lowers = [
+                    None,
+                    Some(Boundary::Line(LinePrefix::new("BEGIN".into()).unwrap())),
+                    Some(Boundary::Text("A".into())),
+                    Some(Boundary::Text(format!("BEGIN{ending}"))),
+                ];
+                let uppers = [
+                    None,
+                    Some(Boundary::Line(LinePrefix::new("END".into()).unwrap())),
+                    Some(Boundary::Text("Z".into())),
+                    Some(Boundary::Text("END".into())),
+                ];
+                for after in &lowers {
+                    for before in &uppers {
+                        if after.is_none() && before.is_none() {
+                            continue;
+                        }
+                        for body in ["", "x", "x\n", "x\r\n", "\n", "one\ntwo\n"] {
+                            let block = Block {
+                                index: 1,
+                                name: None,
+                                selector: Selector::Range(Bounds {
+                                    after: after.clone(),
+                                    before: before.clone(),
+                                }),
+                                body: body.as_bytes().to_vec(),
+                                seal: None,
+                            };
+                            let blocks = [block];
+                            match apply(&blocks, target.as_bytes()) {
+                                Ok(output) => {
+                                    assert_eq!(apply(&blocks, &output).unwrap(), output);
+                                    accepted += 1;
+                                }
+                                Err(error) => {
+                                    assert_eq!(diagnostic(error).code(), Code::R1);
+                                    refused += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!((accepted, refused), (680, 40));
+    }
+
+    #[test]
+    fn scoped_lines_ignore_indentation_and_keep_unmanaged_contents() {
+        let blocks = blocks(concat!(
+            "{{#patch \"line\" prefix=\"tabs=\" before_line=\"[python]\"}}true{{/patch}}\n",
+            "{{#patch \"line\" prefix=\"tabs=\" after_line=\"[python]\" before_line=\"[end]\"}}false{{/patch}}",
+        ));
+        for ending in ["\n", "\r\n"] {
+            for indent in ["", "    ", "\t", " \t"] {
+                let target = format!(
+                    "tabs=old{ending}[python]{ending}{indent}tabs=old{ending}local=42{ending}[end]"
+                );
+                let wanted = format!(
+                    "tabs=true{ending}[python]{ending}{indent}tabs=false{ending}local=42{ending}[end]"
+                );
+                let output = apply(&blocks, target.as_bytes()).unwrap();
+                assert_eq!(output, wanted.as_bytes());
+                assert_eq!(apply(&blocks, &output).unwrap(), output);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_field_empty_range_and_missing_line_have_distinct_authority() {
+        for (source, target, existing, collectible) in [
+            (r#"{{#patch "line" prefix="x="}}new{{/patch}}"#, "x=\n", Some(&b""[..]), true),
+            (r#"{{#patch "range" after="<" before=">"}}new{{/patch}}"#, "<>", None, true),
+            (
+                r#"{{#patch "line" prefix="x=" insert_before="y="}}new{{/patch}}"#,
+                "y=\n",
+                None,
+                false,
+            ),
+        ] {
+            let blocks = blocks(source);
+            let mut observed = Vec::new();
+            patched_bytes(
+                "home/a",
+                &blocks,
+                target.as_bytes(),
+                |block| Ok(Cow::Borrowed(&block.body)),
+                |_, current, _| observed.push(current.map(<[u8]>::to_vec)),
+            )
+            .unwrap();
+            assert_eq!(observed, vec![existing.map(<[u8]>::to_vec)]);
+            assert_eq!(
+                collect_ranges("home/a", blocks.iter(), target.as_bytes(), &[1]).is_ok(),
+                collectible
+            );
+        }
+    }
+
+    #[test]
+    fn marker_suffixes_can_be_updated_without_destroying_their_line_boundaries() {
+        let patches = blocks(concat!(
+            "{{#patch \"range\" after_line=\"START:\" before_line=\"END:\"}}\nnew\n{{/patch}}\n",
+            "{{#patch \"line\" prefix=\"START:\"}}left{{/patch}}\n",
+            "{{#patch \"line\" prefix=\"END:\"}}right{{/patch}}",
+        ));
+        assert_eq!(
+            apply(&patches, b"START:old\nold\nEND:old\n").unwrap(),
+            b"START:left\nnew\nEND:right\n"
+        );
+        let destroying = patches
+            .iter()
+            .take(1)
+            .cloned()
+            .chain(blocks(r#"{{#patch "range" after="START:" before="old\nEND:"}}{{/patch}}"#))
+            .collect::<Vec<_>>();
+        assert!(apply(&destroying, b"START:old\nold\nEND:old\n").is_err());
+    }
+
+    #[test]
+    fn same_position_line_insertions_keep_order_but_duplicate_range_owners_fail() {
+        let lines = blocks(concat!(
+            "{{#patch \"line\" prefix=\"x=\" insert_before=\"local=\"}}1{{/patch}}\n",
+            "{{#patch \"line\" prefix=\"y=\" insert_before=\"local=\"}}2{{/patch}}",
+        ));
+        assert_eq!(apply(&lines, b"\tlocal=42\r\n").unwrap(), b"\tx=1\r\n\ty=2\r\n\tlocal=42\r\n");
+        let ranges = blocks(concat!(
+            "{{#patch \"range\" after_line=\"START\" before_line=\"END\"}}\na\n{{/patch}}\n",
+            "{{#patch \"range\" after_line=\"START\" before_line=\"END\"}}\nb\n{{/patch}}",
+        ));
+        assert!(apply(&ranges, b"START\nEND\n").is_err());
+    }
+
+    #[test]
+    fn invalid_selectors_are_rejected_without_guessing_another_ownership_mode() {
+        for source in [
+            r#"{{#patch "between" after="A" before="B"}}x{{/patch}}"#,
+            r#"{{#patch "lines" after_line="A" before_line="B"}}x{{/patch}}"#,
+            r#"{{#patch "range"}}x{{/patch}}"#,
+            r#"{{#patch "line" after_line="A"}}x{{/patch}}"#,
+            r#"{{#patch "range" after="A" after_line="A"}}x{{/patch}}"#,
+            r#"{{#patch "range" before="B" before_line="B"}}x{{/patch}}"#,
+            r#"{{#patch "range" prefix="x" before="B"}}x{{/patch}}"#,
+            r#"{{#patch "range" before_line="\tB"}}x{{/patch}}"#,
+            r#"{{#patch "range" after_line="A\n"}}x{{/patch}}"#,
+        ] {
+            let error = diagnostic(
+                source_layout("home/a", source.as_bytes()).err().expect("invalid selector"),
+            );
+            assert!(error.to_string().contains("E-R1"), "{source}: {error}");
+        }
+    }
+
+    #[test]
+    fn line_boundaries_refuse_missing_ambiguous_and_unterminated_markers() {
+        let range = blocks(
+            "{{#patch \"range\" name=\"group\" after_line=\"START\" before_line=\"END\"}}\nx\n{{/patch}}",
+        );
+        for target in
+            ["START", "START\nx\n", "START\nSTART\nEND\n", "END\nSTART\nx\n", "START\nEND\nEND\n"]
+        {
+            let error = diagnostic(apply(&range, target.as_bytes()).unwrap_err()).to_string();
+            assert!(error.contains("E-PA1") && error.contains("group"), "{error}");
+        }
+        assert_eq!(apply(&range, b"START\nold\nEND").unwrap(), b"START\nx\nEND");
+        let duplicate = blocks(
+            "{{#patch \"range\" after_line=\"START\" before_line=\"END\"}}\nEND\n{{/patch}}",
+        );
+        assert!(apply(&duplicate, b"START\nold\nEND\n").is_err());
+    }
 }

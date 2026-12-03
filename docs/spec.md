@@ -54,22 +54,37 @@ Helper arguments are bare data keys or string, integer, and boolean literals. A 
 
 <a id="patch"></a>
 
-## Byte patches
+## Text patches
 
-A source with `patch` blocks patches one existing target. The target is searched as bytes. Outside the blocks only text and comments are allowed, and they contribute no output. A body is a text template or an exclusive seal. An empty body clears its owned range. A nonempty body rendering empty is an error. Standalone block tag lines are removed, and the content newline preceding a standalone closing tag remains.
+A source with `patch` blocks patches one existing target. Outside the blocks only text and comments are allowed, and they contribute no output. A body is a text template or an exclusive local seal. An explicitly empty body clears its range; a nonempty template rendering empty produces `E-PA1`. Standalone block tag lines are removed, and the content newline preceding a standalone closing tag remains.
 
-| Mode | Required arguments | Optional arguments |
+| Selector | Required arguments | Optional arguments |
 | --- | --- | --- |
-| `patch "between"` | `after`, `before` | `name` |
-| `patch "line"` | `prefix` | `after` and `before` together, `insert_before`, `name` |
+| `patch "line"` | `prefix` | Boundaries, `insert_before`, `name` |
+| `patch "range"` | At least one boundary | `name` |
 
-Arguments are nonempty string literals. `after` and `before` must be distinct. A name is case-sensitive, unique in the source, and consists of ASCII letters, digits, underscores, and hyphens. A line locator starts with an unindented single-line prefix. The insertion anchor is also an unindented single-line prefix, and neither prefix may start with the other. The body of a line patch must contain neither CR nor LF. Unsupported arguments and invalid body shape produce `E-R1`.
+| Boundary | Matching and position |
+| --- | --- |
+| `after` | Exact text; start after its bytes. |
+| `before` | Exact text; stop before its bytes. |
+| `after_line` | Unindented line prefix; start after that complete line, including its ending. |
+| `before_line` | Unindented line prefix; stop at that line's beginning, before its indentation. |
 
-- For `between`, find exactly one occurrence of `after` in the input and exactly one occurrence of `before` after the end of that match. Replace the interval between them, including a zero-length interval. Both markers are retained.
-- For `line`, an optional marker pair uses the same search and must bound whole lines. Physical lines are separated by LF, with CRLF recognized as one ending. Match the prefix after leading spaces and tabs. A unique match retains indentation, prefix, and line ending, and replaces its entire suffix. Multiple matches fail. With no match, a prefix found inside a line prevents insertion. Otherwise `insert_before` can insert before exactly one anchor line in scope. The new line uses the anchor's indentation and ending. With an unterminated anchor, use the first ending in the file, or LF if none exists.
-- Find every edit on the same original bytes. Edits must be disjoint and preserve all retained locator ranges. Multiple line insertions at one position are applied in source order. Resolve the complete set again on changed output. It must succeed without another byte change.
+Boundary arguments are nonempty string literals. Give at most one boundary unit on each side. An omitted left or right boundary means the start or end of the file. Identical boundaries of the same unit are invalid. A name is case-sensitive, unique in the source, and consists of ASCII letters, digits, underscores, and hyphens. Unsupported modes and parameters produce `E-R1`; there are no mode aliases.
 
-A missing target, an absent or ambiguous required locator, an invalid search range, intersecting edits, or output that fails to converge produces `E-PA1`. Publication requires the original target digest to still match.
+Resolve the left boundary uniquely in the complete input, then the right boundary uniquely in the remaining region. Exact text searches count overlapping occurrences. Line prefixes match after leading ASCII spaces and tabs, with LF separating physical lines and CRLF recognized as one ending. Bare CR is not a separator. A line prefix is nonempty, has no leading space or tab, and contains neither CR nor LF. `after_line` requires a terminated marker line; `before_line` may select an unterminated last line. Missing, ambiguous, or out-of-order locations produce `E-PA1`.
+
+- `range` replaces the bytes between the boundaries, retaining their markers. It may combine text and line boundaries and may select an empty interval. Its body is literal output: no automatic indentation, line-ending conversion, punctuation, or structural parsing occurs.
+- `line` requires its boundary range to contain complete physical lines. The entire file is used when no boundaries are given. Match `prefix` after leading spaces and tabs; a unique match retains indentation, prefix and line ending, replacing the entire suffix. Multiple matches fail. A prefix occurring inside another line prevents insertion.
+- With a missing line, `insert_before` can insert before exactly one anchor line in scope. The anchor is an unindented line prefix, and neither it nor `prefix` may start with the other. The new line uses the anchor's indentation and ending. With an unterminated anchor, use the first ending in the file, or LF if none exists. Multiple missing lines at the same anchor are inserted in source order.
+
+A line body cannot contain CR or LF. A nonempty range body before `before_line` must end with LF to preserve that marker's line start. An empty body there is permitted only when the left edge is already a line start: file start, a valid `after_line`, or `after` text ending in LF. Invalid body shape produces `E-R1` before publication. Retained marker prefixes and necessary after-line endings cannot be overwritten by another edit; mutable suffixes on marker lines are not frozen.
+
+An existing line with an empty suffix is an existing value and remains subject to overwrite protection. An empty range has no existing bytes to replace and can be collected as empty bytes. A missing line can be inserted by apply but cannot be collected as an empty value by absorb. Multiple empty range owners at the same position are refused.
+
+Find every edit on the same original bytes. Edits must be disjoint and preserve all retained locator ranges. Resolve the complete set again on changed output; it must succeed without another byte change. A missing target, absent or ambiguous locator, invalid search range, intersecting edit, or nonconvergent output produces `E-PA1`. Publication requires the original target digest to still match.
+
+Deployment records identify the selector's meaning: prefix, boundary units, boundary text and omitted edges. Names, source ordering, template quote style, insertion fallback and observed offsets are not identity. Existing unchanged text selectors retain their record identities. New line-boundary selectors do not inherit text-boundary baselines even when they happen to select the same bytes. Equal target and desired bytes can be confirmed by normal apply; differing bytes without a baseline remain protected.
 
 <a id="seals"></a>
 

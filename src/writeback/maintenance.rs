@@ -1,5 +1,6 @@
 //! Ciphertext maintenance follows definitions, independently of deployment selection.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io::{IsTerminal, Read};
 use std::path::Path;
@@ -77,14 +78,14 @@ pub(super) fn seal_shared(
         let rendered = binding.render(&value)?;
         if let Some(index) = index {
             if let Some(SourceLayout::Patch(blocks)) = layout {
-                if rendered.is_empty()
-                    || (matches!(
-                        blocks[index - 1].block.selector,
-                        crate::patch::Selector::Line { .. }
-                    ) && !crate::patch::single_line(&rendered))
-                {
+                if rendered.is_empty() {
                     return Err(content::collection_error(path, "a representable patch body"));
                 }
+                blocks[index - 1]
+                    .block
+                    .selector
+                    .prepare_body(Cow::Borrowed(&rendered))
+                    .map_err(|_| content::collection_error(path, "a representable patch body"))?;
             }
         }
     }

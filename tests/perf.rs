@@ -241,6 +241,36 @@ fn change_sources(repo: &TempDir, byte: u8) {
     }
 }
 
+#[test]
+#[ignore = "release only"]
+fn patch_line_scopes() {
+    for (count, padding) in [(24, 228 * 11), (200, 1024 * 1024)] {
+        let repo = TempDir::new().unwrap();
+        let target = TempDir::new().unwrap();
+        let t = slash(target.path());
+        fs::write(
+            repo.path().join("tuckin.toml"),
+            format!("[map.home]\nwin = \"abs:{t}\"\nposix = \"abs:{t}\"\n"),
+        )
+        .unwrap();
+        fs::create_dir(repo.path().join("home")).unwrap();
+        let mut source = String::new();
+        let mut bytes = String::new();
+        for index in 0..count {
+            source.push_str(&format!("{{{{#patch \"line\" prefix=\"value=\" after_line=\"S{index:04}:\" before_line=\"E{index:04}:\"}}}}ready{{{{/patch}}}}\n"));
+            bytes.push_str(&format!("S{index:04}:\n  value=ready\nE{index:04}:\n"));
+        }
+        bytes.push_str(&"local=keep\n".repeat(padding / 11));
+        fs::write(repo.path().join("home/a.txt"), source).unwrap();
+        fs::write(target.path().join("a.txt"), &bytes).unwrap();
+        let elapsed = best_of(5, || {
+            let repo = tuckin::repo_at(repo.path()).unwrap();
+            assert_eq!(build_plan(&repo), 1);
+        });
+        println!("patch plan, {count} blocks, {} bytes: {elapsed:?}", bytes.len());
+    }
+}
+
 /// One publish step at a time, so the 3x gap between pulith and a hand-written
 /// `write` + `rename` can be attributed to a syscall rather than to "staging".
 ///

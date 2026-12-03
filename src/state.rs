@@ -15,7 +15,7 @@ use pulith::local::{LocalError, LocalObservation};
 use sha2::{Digest, Sha256};
 
 use crate::diag::Error;
-use crate::patch::{Boundaries, Selector};
+use crate::patch::{Boundary, Bounds, Selector};
 use crate::scan::folded_path;
 
 const TAG_BYTES: usize = 32;
@@ -67,22 +67,53 @@ pub(crate) fn slot(selector: Option<&Selector>) -> Fingerprint {
         hasher.update((text.len() as u64).to_le_bytes());
         hasher.update(text.as_bytes());
     }
-    fn bounds(hasher: &mut Sha256, scope: &Boundaries) {
-        field(hasher, &scope.after);
-        field(hasher, &scope.before);
+    fn text_pair(bounds: &Bounds) -> Option<(&str, &str)> {
+        match (&bounds.after, &bounds.before) {
+            (Some(Boundary::Text(after)), Some(Boundary::Text(before))) => Some((after, before)),
+            _ => None,
+        }
+    }
+    fn edges(hash: &mut Sha256, bounds: &Bounds) {
+        for edge in [&bounds.after, &bounds.before] {
+            match edge {
+                None => hash.update([0]),
+                Some(Boundary::Text(text)) => {
+                    hash.update([1]);
+                    field(hash, text);
+                }
+                Some(Boundary::Line(prefix)) => {
+                    hash.update([2]);
+                    field(hash, prefix.as_str());
+                }
+            }
+        }
     }
     let mut hash = Sha256::new();
     match selector {
         None => hash.update([0]),
-        Some(Selector::Between(scope)) => {
-            hash.update([1]);
-            bounds(&mut hash, scope);
+        Some(Selector::Range(bounds)) => {
+            if let Some((after, before)) = text_pair(bounds) {
+                hash.update([1]);
+                field(&mut hash, after);
+                field(&mut hash, before);
+            } else {
+                hash.update([3]);
+                edges(&mut hash, bounds);
+            }
         }
-        Some(Selector::Line { prefix, within, .. }) => {
-            hash.update([2, u8::from(within.is_some())]);
-            field(&mut hash, prefix);
-            if let Some(scope) = within {
-                bounds(&mut hash, scope);
+        Some(Selector::Line { prefix, bounds, .. }) => {
+            if let Some((after, before)) = text_pair(bounds) {
+                hash.update([2, 1]);
+                field(&mut hash, prefix.as_str());
+                field(&mut hash, after);
+                field(&mut hash, before);
+            } else if bounds.after.is_none() && bounds.before.is_none() {
+                hash.update([2, 0]);
+                field(&mut hash, prefix.as_str());
+            } else {
+                hash.update([4]);
+                field(&mut hash, prefix.as_str());
+                edges(&mut hash, bounds);
             }
         }
     }
@@ -275,4 +306,57 @@ fn limit() -> RecordLimit {
 
 fn state_error(error: impl std::fmt::Display) -> Error {
     Error::bare(format!("deployment state: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::content::{SourceLayout, source_layout};
+
+    fn selector(source: &str) -> Selector {
+        let SourceLayout::Patch(mut blocks) = source_layout("home/a", source.as_bytes()).unwrap()
+        else {
+            panic!("expected a patch");
+        };
+        blocks.pop().unwrap().block.selector
+    }
+
+    #[test]
+    fn unchanged_selector_meanings_keep_their_existing_record_keys() {
+        for (source, expected) in [
+            (
+                r#"{{#patch "range" after="A" before="B"}}{{/patch}}"#,
+                "df99d1f2c569b85ba7c814d32151c9159b72a015169e17d8ced5b5323f96ebef",
+            ),
+            (
+                r#"{{#patch "line" prefix="x="}}{{/patch}}"#,
+                "b03aa0ac82ad6e7d99ef445d6b6f563f5a8c4f43dfaf3a40797d8d3017987596",
+            ),
+            (
+                r#"{{#patch "line" prefix="x=" after="A\n" before="B"}}{{/patch}}"#,
+                "4ce3f16c137ccad4bb7ed6bea4c718f4e61f99326062a940ef5111d12bf6d984",
+            ),
+        ] {
+            let actual: String =
+                slot(Some(&selector(source))).iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn record_identity_tracks_boundary_units_but_not_names_or_insertion_fallbacks() {
+        let text = selector(r#"{{#patch "line" prefix="x=" after="A\n" before="B"}}{{/patch}}"#);
+        let line = selector(
+            r#"{{#patch "line" name="first" prefix="x=" after_line="A" before_line="B" insert_before="local="}}{{/patch}}"#,
+        );
+        let renamed = selector(
+            r#"{{#patch 'line' name='second' prefix='x=' after_line='A' before_line='B' insert_before='other='}}{{/patch}}"#,
+        );
+        assert_ne!(slot(Some(&text)), slot(Some(&line)));
+        assert_eq!(slot(Some(&line)), slot(Some(&renamed)));
+        assert_ne!(
+            slot(Some(&line)),
+            slot(Some(&selector(r#"{{#patch "line" prefix="x=" before_line="B"}}{{/patch}}"#)))
+        );
+    }
 }

@@ -1,14 +1,14 @@
 {
   "repository": "nostalume/tuckin",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "archives": {
     "x86_64-linux": {
       "platform": "linux-x86_64",
-      "hash": "sha256-rxgQ8SYKTE8WwXxTGz6isBxlEBQEHrzCzgnjWeOVPd0="
+      "hash": "sha256-hW08PgI+VAzaB/vMyHmkLg3pPLKV8/EeLLQiG/54K+Q="
     },
     "aarch64-darwin": {
       "platform": "macos-aarch64",
-      "hash": "sha256-IKi9h4GFwBcbBhgu6e2XKNB3dCkVssZE5Sksmh1H1SE="
+      "hash": "sha256-Ewtkuz1t0ZqRyn68Yc3EHpQEUjOsJrx4FbyzxhzxOOc="
     }
   }
 }

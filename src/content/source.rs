@@ -555,6 +555,9 @@ pub(super) fn decode_literal(
     source: &[u8],
     active_after: bool,
 ) -> Result<Vec<u8>, Error> {
+    if !active_after && !source.windows(2).any(|part| part == b"{{") {
+        return Ok(source.to_vec());
+    }
     let mut out = Vec::with_capacity(source.len());
     let mut i = 0;
     while i < source.len() {

@@ -257,7 +257,7 @@ fn patch_line_scopes() {
         let mut source = String::new();
         let mut bytes = String::new();
         for index in 0..count {
-            source.push_str(&format!("{{{{#patch \"line\" prefix=\"value=\" after_line=\"S{index:04}:\" before_line=\"E{index:04}:\"}}}}ready{{{{/patch}}}}\n"));
+            source.push_str(&format!("{{{{#patch prefix=\"value=\" after_line=\"S{index:04}:\" before_line=\"E{index:04}:\"}}}}ready{{{{/patch}}}}\n"));
             bytes.push_str(&format!("S{index:04}:\n  value=ready\nE{index:04}:\n"));
         }
         bytes.push_str(&"local=keep\n".repeat(padding / 11));

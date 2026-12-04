@@ -38,6 +38,12 @@ impl Record {
         self.0.insert(slot, value);
     }
 
+    pub(crate) fn retain_slot(&mut self, slot: Fingerprint, previous: &Self) {
+        if let Some(value) = previous.0.get(&slot) {
+            self.0.insert(slot, *value);
+        }
+    }
+
     pub(crate) fn matches(&self, slot: &Fingerprint, value: &Fingerprint) -> Option<bool> {
         self.0.get(slot).map(|saved| saved == value)
     }
@@ -314,7 +320,8 @@ mod tests {
     use crate::content::{SourceLayout, source_layout};
 
     fn selector(source: &str) -> Selector {
-        let SourceLayout::Patch(mut blocks) = source_layout("home/a", source.as_bytes()).unwrap()
+        let SourceLayout::Fragments(mut blocks) =
+            source_layout("home/a", source.as_bytes()).unwrap()
         else {
             panic!("expected a patch");
         };
@@ -325,15 +332,15 @@ mod tests {
     fn unchanged_selector_meanings_keep_their_existing_record_keys() {
         for (source, expected) in [
             (
-                r#"{{#patch "range" after="A" before="B"}}{{/patch}}"#,
+                r#"{{#patch after="A" before="B"}}{{/patch}}"#,
                 "df99d1f2c569b85ba7c814d32151c9159b72a015169e17d8ced5b5323f96ebef",
             ),
             (
-                r#"{{#patch "line" prefix="x="}}{{/patch}}"#,
+                r#"{{#patch prefix="x="}}{{/patch}}"#,
                 "b03aa0ac82ad6e7d99ef445d6b6f563f5a8c4f43dfaf3a40797d8d3017987596",
             ),
             (
-                r#"{{#patch "line" prefix="x=" after="A\n" before="B"}}{{/patch}}"#,
+                r#"{{#patch prefix="x=" after="A\n" before="B"}}{{/patch}}"#,
                 "4ce3f16c137ccad4bb7ed6bea4c718f4e61f99326062a940ef5111d12bf6d984",
             ),
         ] {
@@ -345,18 +352,18 @@ mod tests {
 
     #[test]
     fn record_identity_tracks_boundary_units_but_not_names_or_insertion_fallbacks() {
-        let text = selector(r#"{{#patch "line" prefix="x=" after="A\n" before="B"}}{{/patch}}"#);
+        let text = selector(r#"{{#patch prefix="x=" after="A\n" before="B"}}{{/patch}}"#);
         let line = selector(
-            r#"{{#patch "line" name="first" prefix="x=" after_line="A" before_line="B" insert_before="local="}}{{/patch}}"#,
+            r#"{{#patch name="first" prefix="x=" after_line="A" before_line="B" insert_before="local="}}{{/patch}}"#,
         );
         let renamed = selector(
-            r#"{{#patch 'line' name='second' prefix='x=' after_line='A' before_line='B' insert_before='other='}}{{/patch}}"#,
+            r#"{{#patch name='second' prefix='x=' after_line='A' before_line='B' insert_before='other='}}{{/patch}}"#,
         );
         assert_ne!(slot(Some(&text)), slot(Some(&line)));
         assert_eq!(slot(Some(&line)), slot(Some(&renamed)));
         assert_ne!(
             slot(Some(&line)),
-            slot(Some(&selector(r#"{{#patch "line" prefix="x=" before_line="B"}}{{/patch}}"#)))
+            slot(Some(&selector(r#"{{#patch prefix="x=" before_line="B"}}{{/patch}}"#)))
         );
     }
 }

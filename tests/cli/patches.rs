@@ -5,9 +5,9 @@ fn line_and_range_selection_share_apply_diff_and_absorb() {
     let f = fixture();
     for ending in ["\n", "\r\n"] {
         f.source("home/a.txt", format!(concat!(
-            "{{{{#patch \"line\" prefix=\"tabs=\" before_line=\"[python]\"}}}}true{{{{/patch}}}}\n",
-            "{{{{#patch \"line\" prefix=\"tabs=\" after_line=\"[python]\" before_line=\"[group]\"}}}}false{{{{/patch}}}}\n",
-            "{{{{#patch \"range\" name=\"group\" after_line=\"[group]\" before_line=\"[end]\"}}}}{0}managed=true{0}{{{{/patch}}}}",
+            "{{{{#patch prefix=\"tabs=\" before_line=\"[python]\"}}}}true{{{{/patch}}}}\n",
+            "{{{{#patch prefix=\"tabs=\" after_line=\"[python]\" before_line=\"[group]\"}}}}false{{{{/patch}}}}\n",
+            "{{{{#patch name=\"group\" after_line=\"[group]\" before_line=\"[end]\"}}}}{0}managed=true{0}{{{{/patch}}}}",
         ), ending));
         f.target("a.txt", format!("tabs=old{ending}[python]{ending}\ttabs=old{ending}[group]{ending}old=true{ending}[end]{ending}local=42{ending}"));
         let out = assert_success(tuckin(
@@ -40,18 +40,18 @@ fn line_and_range_selection_share_apply_diff_and_absorb() {
 #[test]
 fn new_boundary_units_need_their_own_baseline_but_renaming_does_not() {
     let f = fixture();
-    f.source(
-        "home/a.txt",
-        r#"{{#patch "line" prefix="x=" after="START\n" before="END"}}1{{/patch}}"#,
-    );
+    f.source("home/a.txt", r#"{{#patch prefix="x=" after="START\n" before="END"}}1{{/patch}}"#);
     f.target("a.txt", "START\nx=0\nEND\n");
     assert_success(tuckin(f.repo.path(), &["apply", "--no-scripts", "--overwrite", "home/a.txt"]));
-    f.source("home/a.txt", r#"{{#patch "line" name="one" prefix="x=" after_line="START" before_line="END"}}2{{/patch}}"#);
+    f.source(
+        "home/a.txt",
+        r#"{{#patch name="one" prefix="x=" after_line="START" before_line="END"}}2{{/patch}}"#,
+    );
     let blocked = tuckin(f.repo.path(), &["apply", "--no-scripts", "home/a.txt"]);
     assert_eq!(blocked.status.code(), Some(2));
     assert_eq!(fs::read(f.target.path().join("a.txt")).unwrap(), b"START\nx=1\nEND\n");
     assert_success(tuckin(f.repo.path(), &["apply", "--no-scripts", "--overwrite", "home/a.txt"]));
-    f.source("home/a.txt", r#"{{#patch 'line' name='two' prefix='x=' after_line='START' before_line='END' insert_before='unused='}}3{{/patch}}"#);
+    f.source("home/a.txt", r#"{{#patch name='two' prefix='x=' after_line='START' before_line='END' insert_before='unused='}}3{{/patch}}"#);
     assert_success(tuckin(f.repo.path(), &["apply", "--no-scripts", "home/a.txt"]));
     assert_eq!(fs::read(f.target.path().join("a.txt")).unwrap(), b"START\nx=3\nEND\n");
 }
@@ -63,8 +63,8 @@ fn named_range_seals_keep_unused_bodies_closed_and_reject_unrepresentable_input(
     let identity_text = slash(&identity);
     let envs = [("AGE_IDENTITY_FILE", identity_text.as_str())];
     let declaration = concat!(
-        "{{#patch \"range\" name=\"group\" after_line=\"START\" before_line=\"END\"}}{{#seal}}{{/seal}}{{/patch}}\n",
-        "{{#patch \"line\" name=\"auth\" prefix=\"token=\"}}{{#seal}}{{/seal}}{{/patch}}",
+        "{{#patch name=\"group\" after_line=\"START\" before_line=\"END\"}}{{#seal}}{{/seal}}{{/patch}}\n",
+        "{{#patch name=\"auth\" prefix=\"token=\"}}{{#seal}}{{/seal}}{{/patch}}",
     );
     f.source("home/a.txt", declaration);
     f.target("a.txt", "START\nprivate-range\nEND\ntoken=old\n");
@@ -119,8 +119,7 @@ fn protected_edit_rejects_a_line_body_with_a_newline_before_source_publication()
     let (keys, identity) = f.prepare_seals();
     let identity_text = slash(&identity);
     let envs = [("AGE_IDENTITY_FILE", identity_text.as_str())];
-    let declaration =
-        "{{#patch \"line\" name=\"auth\" prefix=\"token=\"}}{{#seal}}{{/seal}}{{/patch}}";
+    let declaration = "{{#patch name=\"auth\" prefix=\"token=\"}}{{#seal}}{{/seal}}{{/patch}}";
     f.source("home/a.txt", declaration);
     let edited = declaration.replace("{{#seal}}", "{{#seal}}one\ntwo");
     let (name, body) = shell::writer(&edited);

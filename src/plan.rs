@@ -2,7 +2,6 @@
 //!
 //! One verdict determines what to report and which publication condition to use.
 
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
@@ -11,9 +10,9 @@ use std::path::{Path, PathBuf};
 use pulith::hash::DigestValue;
 use pulith::local::{LocalError, LocalPath, OpenedFile};
 
-use crate::content::{self, Form, Rendered, SealSite};
+use crate::content::{self, Form, Rendered, Role, SealSite, unfilled_seal};
 use crate::data::Data;
-use crate::diag::{Code, Diag, Error};
+use crate::diag::{Diag, Error};
 use crate::files::{bare_io, open_regular, read_opened, read_regular};
 use crate::patch;
 use crate::scan::{Entry, Placements, Repo, check_source_parent};
@@ -158,13 +157,7 @@ impl Repo {
         let mut items = Vec::with_capacity(entries.len());
         for ((entry, rendered), diags) in entries.iter().zip(rendered).zip(&mut found) {
             let Some(rendered) = rendered else { continue };
-            match judge(
-                entry,
-                &placements[entry.spell.as_str()],
-                rendered,
-                &renderer.vault,
-                options,
-            ) {
+            match judge(entry, &placements[entry.spell.as_str()], rendered, renderer, options) {
                 Ok(item) => items.push(item),
                 Err(error) => diags.extend(error.into_diags()?),
             }
@@ -253,12 +246,25 @@ fn judge(
     entry: &Entry,
     position: &Path,
     rendered: Rendered,
-    vault: &Vault,
+    renderer: &content::Renderer,
     options: PlanOptions<'_>,
 ) -> Result<Item, Error> {
     let form = rendered.form();
     let sealed = rendered.sealed();
-    if sealed {
+    let rendered = match rendered {
+        Rendered::Private(inner) => *inner,
+        other => other,
+    };
+    let existing = open_regular(position, &entry.spell, "target file")?;
+    let writes = existing.is_none()
+        || match &rendered {
+            Rendered::Document(doc) => {
+                doc.whole || doc.blocks.iter().any(|slot| slot.block.role == Role::Patch)
+            }
+            Rendered::Fragments(blocks) => blocks.iter().any(|block| block.role == Role::Patch),
+            _ => true,
+        };
+    if sealed && writes {
         let target = LocalPath::new(position).and_then(|target| target.check_private_publication());
         match target {
             Ok(()) => {}
@@ -270,11 +276,7 @@ fn judge(
     }
 
     let rendered = match rendered {
-        Rendered::Private(inner) => *inner,
-        other => other,
-    };
-    let rendered = match rendered {
-        Rendered::Sealed(site) => Rendered::Whole(open_site(&entry.spell, &site, vault)?),
+        Rendered::Sealed(site) => Rendered::Whole(open_site(&entry.spell, &site, &renderer.vault)?),
         other => other,
     };
     let mut ranges = Comparison {
@@ -284,14 +286,24 @@ fn judge(
         overwrite: options.overwrite,
     };
 
-    let (action, expected, before) = match open_regular(position, &entry.spell, "target file")? {
+    let (action, expected, before) = match existing {
         None => match rendered {
             Rendered::Whole(bytes) => {
                 ranges.compare(None, None, &bytes);
                 (Action::Create, bytes, None)
             }
+            Rendered::Document(doc) => {
+                let output = renderer.materialize(&entry.spell, &doc)?;
+                if doc.whole {
+                    ranges.compare(None, None, &output.bytes);
+                }
+                for (block, span) in &output.slots {
+                    ranges.confirm(block, &output.bytes[span.clone()]);
+                }
+                (Action::Create, output.bytes, None)
+            }
             Rendered::Sealed(_) | Rendered::Private(_) => unreachable!("opened above"),
-            Rendered::Patch(blocks) => {
+            Rendered::Fragments(blocks) => {
                 return Err(patch::missing_target(&entry.spell, &entry.target, &blocks).into());
             }
         },
@@ -303,18 +315,40 @@ fn judge(
                     bytes
                 }
                 Rendered::Sealed(_) | Rendered::Private(_) => unreachable!("opened above"),
-                Rendered::Patch(blocks) => patch::patched_bytes(
-                    &entry.spell,
-                    &blocks,
-                    &current,
-                    |block| open_block(&entry.spell, block, vault),
-                    |block, current, expected| ranges.compare(Some(block), current, expected),
-                )?,
+                Rendered::Fragments(blocks) => {
+                    ranges.retain_records(&blocks);
+                    patch::patched_bytes(
+                        &entry.spell,
+                        &blocks,
+                        &current,
+                        |block| block.open(&entry.spell, &renderer.vault),
+                        |block, current, expected| ranges.compare(Some(block), current, expected),
+                    )?
+                }
+                Rendered::Document(doc) if doc.whole => {
+                    let output = renderer.materialize(&entry.spell, &doc)?;
+                    ranges.compare(None, Some(&current), &output.bytes);
+                    for (block, span) in &output.slots {
+                        ranges.confirm(block, &output.bytes[span.clone()]);
+                    }
+                    output.bytes
+                }
+                Rendered::Document(doc) => {
+                    let blocks = renderer.render_blocks(&entry.spell, &doc.blocks, false)?;
+                    ranges.retain_records(&blocks);
+                    patch::patched_bytes(
+                        &entry.spell,
+                        &blocks,
+                        &current,
+                        |block| block.open(&entry.spell, &renderer.vault),
+                        |block, current, expected| ranges.compare(Some(block), current, expected),
+                    )?
+                }
             };
             let same = current == expected;
             let action = if let Some(blocker) = ranges.blocked {
                 Action::Blocked(blocker)
-            } else if same && (!sealed || owner_only(&file, entry)?) {
+            } else if same && (!writes || !sealed || owner_only(&file, entry)?) {
                 Action::Keep
             } else {
                 Action::Replace { basis: DigestValue::sha256(&current), repair: same }
@@ -352,6 +386,23 @@ struct Comparison<'a> {
 }
 
 impl Comparison<'_> {
+    fn retain_records(&mut self, blocks: &[content::Block]) {
+        if let Some(next) = &mut self.next {
+            for block in blocks.iter().filter(|block| block.role == Role::Record) {
+                next.retain_slot(state::slot(Some(&block.selector)), self.file.record());
+            }
+        }
+    }
+
+    fn confirm(&mut self, block: &content::Block, bytes: &[u8]) {
+        if let Some(next) = &mut self.next {
+            let slot = state::slot(Some(&block.selector));
+            if let Some(value) = self.file.fingerprint(&slot, bytes) {
+                next.insert(slot, value);
+            }
+        }
+    }
+
     fn compare(&mut self, block: Option<&content::Block>, current: Option<&[u8]>, expected: &[u8]) {
         let replacement = current.filter(|bytes| *bytes != expected);
         let check = replacement.is_some() && !self.overwrite && self.blocked.is_none();
@@ -455,37 +506,6 @@ fn open_site(spell: &str, site: &SealSite, vault: &Vault) -> Result<Vec<u8>, Dia
 
 /// The locator's per-block view: a text body is the source's own bytes, a sealed body is opened
 /// once and then reused by the splice and the convergence check.
-fn open_block<'a>(
-    spell: &str,
-    block: &'a content::Block,
-    vault: &Vault,
-) -> Result<Cow<'a, [u8]>, Diag> {
-    let Some(ordinal) = block.seal else {
-        return Ok(Cow::Borrowed(block.body.as_slice()));
-    };
-    if block.body.is_empty() {
-        return Err(unfilled_seal(spell, ordinal, Some(block)));
-    }
-    vault.unseal(&block.body).map(Cow::Owned).map_err(|failure| failure.diag(spell, ordinal))
-}
-
-/// `E-E1` for a seal whose body is still the empty placeholder. The fix is the command
-/// that fills it, spelled so it can be pasted as it stands.
-fn unfilled_seal(spell: &str, seal: usize, block: Option<&content::Block>) -> Diag {
-    Diag::new(Code::E1, spell)
-        .missing(format!("bytes in the body of seal {seal}"))
-        .current("the source holds `{{#seal}}{{/seal}}`")
-        .why("an empty body has no plaintext to compare, and nothing to write")
-        .fix(match block {
-            Some(block) => match &block.name {
-                Some(name) => format!("run `tuckin edit {spell} --seal={name}` to fill this value"),
-                None => format!("run `tuckin edit {spell}` to fill local seals in a protected editor, or name the patch and use --seal=NAME"),
-            },
-            None => format!("run `tuckin edit {spell} --seal` to fill this value"),
-        })
-}
-
-/// A sealed target requires owner-only publication at its destination.
 pub(crate) fn private_target_unavailable(spell: &str, target: &str) -> Diag {
     let remedy = if cfg!(windows) {
         "deploy to local NTFS, or exclude this entry with a [[ignore]] rule"
@@ -502,6 +522,7 @@ pub(crate) fn private_target_unavailable(spell: &str, target: &str) -> Diag {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diag::Code;
     use crate::spell::SlashText;
     use std::fs;
     use tempfile::TempDir;
@@ -712,10 +733,7 @@ mod tests {
 
     #[test]
     fn a_patch_entry_replaces_its_range_in_the_target() {
-        let f = fixture_with(
-            "",
-            &[("home/a.txt", "{{#patch \"line\" prefix=\"port:\"}} 8080{{/patch}}")],
-        );
+        let f = fixture_with("", &[("home/a.txt", "{{#patch prefix=\"port:\"}} 8080{{/patch}}")]);
         fs::write(f.target.path().join("a.txt"), "port: 80\n").unwrap();
         let plan = plan_of(&f);
         assert_eq!(plan[0].form, Form::Patch);
@@ -725,10 +743,7 @@ mod tests {
 
     #[test]
     fn a_patch_entry_that_is_already_converged_is_unchanged() {
-        let f = fixture_with(
-            "",
-            &[("home/a.txt", "{{#patch \"line\" prefix=\"port:\"}} 8080{{/patch}}")],
-        );
+        let f = fixture_with("", &[("home/a.txt", "{{#patch prefix=\"port:\"}} 8080{{/patch}}")]);
         fs::write(f.target.path().join("a.txt"), "port: 8080\n").unwrap();
         let plan = plan_of(&f);
         assert_eq!(plan[0].verdict(), Verdict::Skip);
@@ -736,10 +751,7 @@ mod tests {
 
     #[test]
     fn a_patch_entry_without_a_target_is_pa1() {
-        let f = fixture_with(
-            "",
-            &[("home/a.txt", "{{#patch \"line\" prefix=\"port:\"}} 8080{{/patch}}")],
-        );
+        let f = fixture_with("", &[("home/a.txt", "{{#patch prefix=\"port:\"}} 8080{{/patch}}")]);
         let repo = Repo::scan(f.repo.path()).unwrap();
         let err = repo.plan().unwrap_err();
         let Error::Diag(diag) = &err else { panic!("one refusal, got {err:?}") };
@@ -754,7 +766,7 @@ mod tests {
 
     #[test]
     fn an_ambiguous_patch_anchor_is_pa1_in_the_plan() {
-        let f = fixture_with("", &[("home/a.txt", "{{#patch \"line\" prefix=\"x\"}}y{{/patch}}")]);
+        let f = fixture_with("", &[("home/a.txt", "{{#patch prefix=\"x\"}}y{{/patch}}")]);
         fs::write(f.target.path().join("a.txt"), "x\nx\n").unwrap();
         let repo = Repo::scan(f.repo.path()).unwrap();
         let err = repo.plan().unwrap_err();
@@ -769,7 +781,7 @@ mod tests {
             "",
             &[
                 ("home/a.txt", "{{missing}}"),
-                ("home/b.txt", "{{#patch \"line\" prefix=\"gone\"}}new{{/patch}}"),
+                ("home/b.txt", "{{#patch prefix=\"gone\"}}new{{/patch}}"),
             ],
         );
         fs::write(f.target.path().join("b.txt"), "other\n").unwrap();
@@ -789,7 +801,7 @@ mod tests {
         let f = fixture_with(
             "",
             &[
-                ("home/a.txt", "{{#patch \"line\" prefix=\"gone\"}}new{{/patch}}"),
+                ("home/a.txt", "{{#patch prefix=\"gone\"}}new{{/patch}}"),
                 ("home/b.txt", "{{missing}}"),
             ],
         );
@@ -807,10 +819,7 @@ mod tests {
     fn both_forms_appear_in_one_plan() {
         let f = fixture_with(
             "",
-            &[
-                ("home/a.txt", "whole\n"),
-                ("home/b.txt", "{{#patch \"line\" prefix=\"old\"}}new{{/patch}}"),
-            ],
+            &[("home/a.txt", "whole\n"), ("home/b.txt", "{{#patch prefix=\"old\"}}new{{/patch}}")],
         );
         fs::write(f.target.path().join("b.txt"), "old: new\n").unwrap();
         let plan = plan_of(&f);
@@ -832,7 +841,7 @@ mod tests {
             "",
             &[(
                 "home/a.txt",
-                "{{#patch \"line\" prefix=\"a\"}} A{{/patch}}{{#patch \"line\" prefix=\"c\"}} C{{/patch}}",
+                "{{#patch prefix=\"a\"}} A{{/patch}}{{#patch prefix=\"c\"}} C{{/patch}}",
             )],
         );
         fs::write(f.target.path().join("a.txt"), "a\nc").unwrap();
@@ -899,7 +908,7 @@ mod tests {
         let (_identity, vault, recipients) = sealed_vault();
         let body = recipients.seal(b"K: new\n").unwrap();
         let source = format!(
-            "{{{{#patch \"range\" after=\"H:\\n\" before=\"V: end\\n\"}}}}{{{{#seal}}}}{body}{{{{/seal}}}}{{{{/patch}}}}"
+            "{{{{#patch after=\"H:\\n\" before=\"V: end\\n\"}}}}{{{{#seal}}}}{body}{{{{/seal}}}}{{{{/patch}}}}"
         );
         let f = fixture_with("", &[("home/a.txt", &source)]);
         fs::write(f.target.path().join("a.txt"), "H:\nK: old\nV: end\n").unwrap();

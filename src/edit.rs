@@ -228,7 +228,8 @@ impl Expansion {
         }
         let count = match &layout {
             SourceLayout::Sealed(..) => 1,
-            SourceLayout::Patch(blocks) => {
+            SourceLayout::Fragments(blocks)
+            | SourceLayout::Document(content::Document { blocks, .. }) => {
                 for patch in blocks {
                     if let Some(ordinal) = patch.block.seal {
                         let body = bodies.get(ordinal - 1).ok_or_else(|| edited_seals(name))?;

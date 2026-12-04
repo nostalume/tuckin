@@ -17,6 +17,11 @@ impl std::fmt::Debug for Product {
     }
 }
 
+pub(crate) struct Materialized {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) slots: Vec<(Block, std::ops::Range<usize>)>,
+}
+
 /// One admitted data plane and one lazy identity cache serve the run.
 pub struct Renderer {
     pub(crate) data: Data,
@@ -44,53 +49,124 @@ impl Renderer {
     }
 
     fn render_with(&self, spell: &str, source: &[u8], public: bool) -> Result<Rendered, Error> {
-        let Some(template) = parse_source(spell, source)? else {
-            return Ok(Rendered::Whole(source.to_vec()));
-        };
-        let form = source_form(spell, source, &template)?;
+        let layout = source_layout(spell, source)?;
         if public
-            && (!matches!(form, SourceForm::Text)
-                || references(&template)
-                    .iter()
-                    .any(|key| matches!(self.data.resolve(key), Some((_, Stored::Sealed(_))))))
+            && (!matches!(layout, SourceLayout::Plain | SourceLayout::Template { .. })
+                || self.layout_private(&layout))
         {
             return Err(evaluation_error(spell, "scripts require a whole public template"));
         }
-        match form {
-            SourceForm::Text => {
+        let private = self.layout_private(&layout);
+        let rendered = match layout {
+            SourceLayout::Plain => Rendered::Whole(if std::str::from_utf8(source).is_ok() {
+                source::decode_literal(spell, source, false)?
+            } else {
+                source.to_vec()
+            }),
+            SourceLayout::Template { template, .. } => {
                 let value = self.render_template(spell, &template)?;
-                let rendered = Rendered::Whole(value.bytes);
-                Ok(if value.private { Rendered::Private(Box::new(rendered)) } else { rendered })
+                return Ok(if value.private {
+                    Rendered::Private(Box::new(Rendered::Whole(value.bytes)))
+                } else {
+                    Rendered::Whole(value.bytes)
+                });
             }
-            SourceForm::Sealed(site) => Ok(Rendered::Sealed(site)),
-            SourceForm::Patch(specs) => {
-                let mut private = false;
-                let mut blocks = Vec::with_capacity(specs.len());
-                for (offset, spec) in specs.into_iter().enumerate() {
-                    let index = offset + 1;
-                    let (body, seal) = match spec.body {
-                        BodySpec::Seal(site) => (site.body, Some(site.seal)),
-                        BodySpec::Text(template) => {
-                            let value = self.render_template(spell, template)?;
-                            if value.bytes.is_empty() && !template.elements.is_empty() {
-                                return Err(empty_rendered_body(spell, index));
-                            }
-                            private |= value.private;
-                            (value.bytes, None)
+            SourceLayout::Sealed(site, _) => Rendered::Sealed(site),
+            SourceLayout::Fragments(blocks) => {
+                Rendered::Fragments(self.render_blocks(spell, &blocks, false)?)
+            }
+            SourceLayout::Document(doc) => Rendered::Document(doc),
+        };
+        Ok(if private && !rendered.sealed() {
+            Rendered::Private(Box::new(rendered))
+        } else {
+            rendered
+        })
+    }
+
+    pub(crate) fn render_blocks(
+        &self,
+        spell: &str,
+        blocks: &[SourceBlock],
+        records: bool,
+    ) -> Result<Vec<Block>, Error> {
+        blocks
+            .iter()
+            .map(|slot| {
+                let mut block = slot.block.clone();
+                if block.seal.is_none() && (records || block.role == Role::Patch) {
+                    if let Some(template) = &slot.template {
+                        block.body = self.render_template(spell, template)?.bytes;
+                        if block.body.is_empty() {
+                            return Err(empty_rendered_body(spell, block.index));
                         }
-                    };
-                    blocks.push(Block {
-                        index,
-                        name: spec.name,
-                        selector: spec.selector,
-                        body,
-                        seal,
-                    });
+                    }
                 }
-                let rendered = Rendered::Patch(blocks);
-                Ok(if private { Rendered::Private(Box::new(rendered)) } else { rendered })
+                Ok(block)
+            })
+            .collect()
+    }
+
+    fn layout_private(&self, layout: &SourceLayout) -> bool {
+        if matches!(layout, SourceLayout::Sealed(..)) {
+            return true;
+        }
+        let mut templates = Vec::new();
+        if let SourceLayout::Template { template, .. } = layout {
+            templates.push(template);
+        }
+        if let Some(blocks) = layout.blocks() {
+            if blocks.iter().any(|slot| slot.block.seal.is_some()) {
+                return true;
+            }
+            templates.extend(blocks.iter().filter_map(|slot| slot.template.as_ref()));
+        }
+        for template in templates {
+            for key in references(template) {
+                let Some((_, value)) = self.data.resolve(&key) else { return true };
+                if matches!(value, Stored::Sealed(_)) {
+                    return true;
+                }
             }
         }
+        false
+    }
+
+    pub(crate) fn materialize(
+        &self,
+        spell: &str,
+        document: &Document,
+    ) -> Result<Materialized, Error> {
+        let blocks = self.render_blocks(spell, &document.blocks, true)?;
+        let mut bytes = Vec::new();
+        let mut spans = Vec::new();
+        for part in &document.parts {
+            match part {
+                Part::Text(text) => bytes.extend_from_slice(text),
+                Part::Slot(index) => {
+                    let block = &blocks[*index];
+                    let value = block.open(spell, &self.vault)?;
+                    let value = block
+                        .selector
+                        .prepare_body(value)
+                        .map_err(|reason| crate::patch::body_error(spell, block, reason))?;
+                    if let Selector::Line { prefix, .. } = &block.selector {
+                        bytes.extend_from_slice(prefix.as_str().as_bytes());
+                    }
+                    let start = bytes.len();
+                    bytes.extend_from_slice(&value);
+                    spans.push(start..bytes.len());
+                }
+            }
+        }
+        let found = crate::patch::collect_locations(spell, blocks.iter(), &bytes, &[])?;
+        for ((block, expected), actual) in blocks.iter().zip(&spans).zip(found) {
+            if *expected != actual.value {
+                return Err(crate::patch::body_error(spell, block,
+                    "the selector does not locate the value emitted here; keep its context and boundaries consistent").into());
+            }
+        }
+        Ok(Materialized { bytes, slots: blocks.into_iter().zip(spans).collect() })
     }
 
     pub(crate) fn value(&self, spell: &str, key: &str) -> Result<Product, Error> {
@@ -199,7 +275,11 @@ impl Renderer {
         })
     }
 
-    fn render_template(&self, spell: &str, template: &Template) -> Result<Product, Error> {
+    pub(crate) fn render_template(
+        &self,
+        spell: &str,
+        template: &Template,
+    ) -> Result<Product, Error> {
         let mut result = Product { bytes: Vec::new(), private: false };
         for (index, element) in template.elements.iter().enumerate() {
             let (line, column) = position(template, index);
@@ -235,7 +315,7 @@ pub(crate) fn quote(text: &str) -> String {
 }
 
 /// One shared value and its explicit text format.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Binding {
     pub(crate) key: String,
     prefix: Vec<u8>,
@@ -310,12 +390,17 @@ pub(super) fn binding(template: &Template) -> Option<Binding> {
 }
 
 pub(crate) fn dependencies(spell: &str, source: &[u8]) -> Result<Vec<String>, Error> {
-    if let Some(template) = parse_source(spell, source)? {
-        source_form(spell, source, &template)?;
-        Ok(references(&template).into_iter().collect())
-    } else {
-        Ok(Vec::new())
+    let layout = source_layout(spell, source)?;
+    let mut found = BTreeSet::new();
+    if let SourceLayout::Template { template, .. } = &layout {
+        found.extend(references(template));
     }
+    if let Some(blocks) = layout.blocks() {
+        for template in blocks.iter().filter_map(|slot| slot.template.as_ref()) {
+            found.extend(references(template));
+        }
+    }
+    Ok(found.into_iter().collect())
 }
 
 fn references(template: &Template) -> BTreeSet<String> {

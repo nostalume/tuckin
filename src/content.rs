@@ -1,14 +1,8 @@
-//! Source content: the form, the closed vocabulary, and the one render.
+//! Source admission keeps literal context, located values and capture capabilities together.
 //!
-//! This is the only place where a repository file's bytes can become different bytes without
-//! reading the target. Three decisions shape it:
-//!
-//! - The form is read from the syntax tree, never from the file name. A file that is not
-//!   valid UTF-8, or that does not contain `{{`, has no tree and is copied byte for byte.
-//! - The vocabulary is closed by tag kind and by name. The AST can witness the kind and
-//!   the name, but not `~` or a repeated hash key, so one bounded text scan covers those two.
-//! - Rendering happens once, before any target is read. A patch body is rendered on its
-//!   own; the text outside blocks is never rendered and must hold no tag but a comment.
+//! Ordinary templates produce whole bytes. Complete documents retain context and defer passive
+//! values until restoration needs them. Both directions share the same selectors and source
+//! spans; local seals and shared references keep their protection requirement with the value.
 
 use std::ops::Range;
 use std::path::MAIN_SEPARATOR_STR;
@@ -21,18 +15,18 @@ use crate::lexical;
 use crate::patch::{Boundary, Bounds, LinePrefix, Selector};
 use crate::seal;
 
-/// The two source forms. Only a `patch` block pushes a file into patch form.
+/// Deployment scope: the entire target or only active located patches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Form {
     Whole,
     Patch,
 }
 
-/// One `patch` declaration after rendering: the bytes the source asks for, not yet located in
-/// the target. `index` is the source order (1-based), which every `E-PA1` block must name.
+/// One located declaration with its role and stored or evaluated body. `index` is the source order (1-based), which every `E-PA1` block must name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     pub index: usize,
+    pub role: Role,
     pub name: Option<String>,
     pub selector: Selector,
     /// Text bytes, or the decoded ciphertext when `seal` is set.
@@ -42,16 +36,58 @@ pub struct Block {
     pub seal: Option<usize>,
 }
 
-impl Block {
-    pub(crate) fn label(&self) -> String {
-        match &self.name {
-            Some(name) => format!("patch {name:?} (block {})", self.index),
-            None => format!("patch block {}", self.index),
+impl Role {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Patch => "patch",
+            Self::Record => "record",
         }
     }
 }
 
-/// One seal body as stored, and the container that gives it a position.
+impl Block {
+    pub(crate) fn label(&self) -> String {
+        match &self.name {
+            Some(name) => format!("{} {name:?} (block {})", self.role.name(), self.index),
+            None => format!("{} block {}", self.role.name(), self.index),
+        }
+    }
+}
+
+impl Block {
+    pub(crate) fn open<'a>(
+        &'a self,
+        spell: &str,
+        vault: &crate::seal::Vault,
+    ) -> Result<std::borrow::Cow<'a, [u8]>, Diag> {
+        let Some(ordinal) = self.seal else {
+            return Ok(std::borrow::Cow::Borrowed(&self.body));
+        };
+        if self.body.is_empty() {
+            return Err(unfilled_seal(spell, ordinal, Some(self)));
+        }
+        vault
+            .unseal(&self.body)
+            .map(std::borrow::Cow::Owned)
+            .map_err(|failure| failure.diag(spell, ordinal))
+    }
+}
+
+pub(crate) fn unfilled_seal(spell: &str, seal: usize, block: Option<&Block>) -> Diag {
+    Diag::new(Code::E1, spell)
+        .missing(format!("bytes in the body of seal {seal}"))
+        .current("the source holds `{{#seal}}{{/seal}}`")
+        .why("an empty body has no plaintext to compare, and nothing to write")
+        .fix(match block {
+            Some(block) => match &block.name {
+                Some(name) => format!("run `tuckin edit {spell} --seal={name}` to fill this value"),
+                None => format!("run `tuckin edit {spell}` to fill local seals in a protected editor, or name the fragment and use --seal=NAME"),
+            },
+            None => format!("run `tuckin edit {spell} --seal` to fill this value"),
+        })
+}
+
+/// One local seal body and its ordinal within the source.
 ///
 /// `body` is empty exactly when the source holds `{{#seal}}{{/seal}}`: an unfilled placeholder.
 /// That is not an error here — `edit` fills it and `absorb` skips it — the plan reports `E-E1`
@@ -69,16 +105,21 @@ pub enum Rendered {
     Whole(Vec<u8>),
     Private(Box<Rendered>),
     Sealed(SealSite),
-    Patch(Vec<Block>),
+    Fragments(Vec<Block>),
+    Document(Document),
 }
 
 impl std::fmt::Debug for Rendered {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.sealed() {
+            return f.write_str("Private");
+        }
         match self {
             Self::Private(_) => f.write_str("Private"),
             Self::Whole(bytes) => f.debug_tuple("Whole").field(bytes).finish(),
             Self::Sealed(site) => f.debug_tuple("Sealed").field(site).finish(),
-            Self::Patch(blocks) => f.debug_tuple("Patch").field(blocks).finish(),
+            Self::Fragments(blocks) => f.debug_tuple("Fragments").field(blocks).finish(),
+            Self::Document(_) => f.write_str("Document"),
         }
     }
 }
@@ -88,7 +129,14 @@ impl Rendered {
         match self {
             Rendered::Whole(_) | Rendered::Sealed(_) => Form::Whole,
             Rendered::Private(inner) => inner.form(),
-            Rendered::Patch(_) => Form::Patch,
+            Rendered::Fragments(_) => Form::Patch,
+            Rendered::Document(doc) => {
+                if doc.whole {
+                    Form::Whole
+                } else {
+                    Form::Patch
+                }
+            }
         }
     }
 
@@ -99,7 +147,8 @@ impl Rendered {
             Rendered::Whole(_) => false,
             Rendered::Private(_) => true,
             Rendered::Sealed(_) => true,
-            Rendered::Patch(blocks) => blocks.iter().any(|block| block.seal.is_some()),
+            Rendered::Fragments(blocks) => blocks.iter().any(|block| block.seal.is_some()),
+            Rendered::Document(doc) => doc.blocks.iter().any(|slot| slot.block.seal.is_some()),
         }
     }
 }
@@ -109,143 +158,30 @@ pub use render::Renderer;
 use render::binding;
 pub(crate) use render::{Binding, dependencies};
 
-struct BlockSpec<'a> {
-    name: Option<String>,
-    selector: Selector,
-    body: BodySpec<'a>,
-}
+mod source;
 
-/// A block body before rendering. A seal body is already final: it is ciphertext, not a
-/// template, and rendering it would change the bytes the seal has to open.
-enum BodySpec<'a> {
-    Text(&'a Template),
-    Seal(SealSite),
-}
-
-enum SourceForm<'a> {
-    Text,
-    Sealed(SealSite),
-    Patch(Vec<BlockSpec<'a>>),
-}
-
-fn parse_source(spell: &str, source: &[u8]) -> Result<Option<Template>, Error> {
-    parsable(source)
-        .map(|text| Template::compile(text).map_err(|error| compile_error(spell, &error)))
-        .transpose()
-}
-
-fn source_form<'a>(
-    spell: &str,
-    source: &[u8],
-    template: &'a Template,
-) -> Result<SourceForm<'a>, Error> {
-    match form(template) {
-        Form::Whole => {
-            lexical::check(spell, source)?;
-            match whole_shape(spell, template)? {
-                WholeShape::Template => Ok(SourceForm::Text),
-                WholeShape::Seal(site) => Ok(SourceForm::Sealed(site)),
-            }
-        }
-        Form::Patch => {
-            let specs = check_patch_form(spell, template)?;
-            lexical::check(spell, source)?;
-            Ok(SourceForm::Patch(specs))
-        }
-    }
-}
-
-fn has_expressions(template: &Template) -> bool {
-    template.elements.iter().any(|element| !matches!(element, TemplateElement::RawString(_)))
-}
-
-/// Valid UTF-8 with a tag delimiter has a tree; everything else is copied as bytes.
-fn parsable(source: &[u8]) -> Option<&str> {
-    std::str::from_utf8(source).ok().filter(|text| text.contains("{{"))
-}
-
-fn form(template: &Template) -> Form {
-    if has_patch(&template.elements) { Form::Patch } else { Form::Whole }
-}
-
-fn has_patch(elements: &[TemplateElement]) -> bool {
-    elements.iter().any(|element| match element {
-        TemplateElement::HelperBlock(block) => {
-            is_patch(block) || block.template.as_ref().is_some_and(|body| has_patch(&body.elements))
-        }
-        _ => false,
-    })
-}
-
-fn is_patch(block: &HelperTemplate) -> bool {
-    matches!(&block.name, Parameter::Name(name) if name == "patch")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Patch,
+    Record,
 }
 
 fn is_seal(block: &HelperTemplate) -> bool {
     matches!(&block.name, Parameter::Name(name) if name == "seal")
 }
 
-fn is_seal_element(element: &TemplateElement) -> bool {
-    matches!(element, TemplateElement::HelperBlock(block) if is_seal(block))
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Part {
+    Text(Vec<u8>),
+    Slot(usize),
 }
 
-/// A whole file: expressions and comments are rendered, blocks are not.
-fn check_whole(spell: &str, template: &Template) -> Result<(), Error> {
-    check_nodes(spell, &template.elements, template)
-}
-
-/// A whole file is either a template or one exclusive seal. The branch is on the tree, so a file
-/// with a seal never reaches the renderer: its bytes are the key's answer, not an expression's.
-fn whole_shape(spell: &str, template: &Template) -> Result<WholeShape, Error> {
-    if !template.elements.iter().any(is_seal_element) {
-        check_whole(spell, template)?;
-        return Ok(WholeShape::Template);
-    }
-    let site = exclusive_seal(spell, &template.elements, template, 1)?;
-    Ok(WholeShape::Seal(site))
-}
-
-enum WholeShape {
-    Template,
-    Seal(SealSite),
-}
-
-/// The top level of a patch file: text, comments, and `patch` blocks; nothing else,
-/// because text outside blocks is not rendered and is not allowed to hold a node.
-fn check_patch_form<'a>(spell: &str, template: &'a Template) -> Result<Vec<BlockSpec<'a>>, Error> {
-    let mut specs = Vec::new();
-    let mut names = std::collections::HashSet::new();
-    let mut next_seal = 0;
-    for (index, element) in template.elements.iter().enumerate() {
-        let at = position(template, index);
-        match element {
-            TemplateElement::RawString(_) | TemplateElement::Comment(_) => {}
-            TemplateElement::HelperBlock(block) if is_patch(block) => {
-                let spec = check_patch(spell, block, at, &mut next_seal)?;
-                if let Some(name) = &spec.name
-                    && !names.insert(name.clone())
-                {
-                    return Err(Diag::new(Code::R1, spell)
-                        .missing("a unique patch name")
-                        .current(format!("line {}, column {}: duplicate name {name:?}", at.0, at.1))
-                        .why("the name selects one patch within this file")
-                        .fix("rename one of the patches")
-                        .into());
-                }
-                specs.push(spec);
-            }
-            _ => {
-                return Err(forbidden(
-                    spell,
-                    at,
-                    "a tag outside any `patch` block",
-                    "a patch file renders only block bodies; text outside them is for humans",
-                    "move the tag inside a `patch` block, or remove it",
-                ));
-            }
-        }
-    }
-    Ok(specs)
+/// A complete document retains literal context and one declaration per located value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Document {
+    pub(crate) blocks: Vec<SourceBlock>,
+    pub(crate) parts: Vec<Part>,
+    pub(crate) whole: bool,
 }
 
 /// The closure rule for a context where tags are rendered: a whole file or a patch body.
@@ -263,8 +199,8 @@ fn check_nodes(spell: &str, elements: &[TemplateElement], owner: &Template) -> R
                     spell,
                     at,
                     format!("block `{}`", name_of(&block.name)),
-                    "`patch` and `seal` are the only blocks, and a block cannot nest inside another",
-                    "use a `patch` block at the top level, or remove this block",
+                    "a text body contains expressions or one exclusive seal; fragments belong to the document",
+                    "put located patch/record blocks directly in the document, or remove this block",
                 ));
             }
             other => {
@@ -329,7 +265,7 @@ fn check_expression_shape(
             spell,
             at,
             "a hash argument on a function",
-            "only `patch` accepts locating arguments",
+            "only `patch` and `record` accept locating arguments",
             "pass the value as a positional argument",
         ));
     }
@@ -375,7 +311,7 @@ fn check_function(
                 spell,
                 at,
                 format!("name `{other}`"),
-                "only `env`, `which`, `join` and `quote` are callable, and `patch` is a block",
+                "only `env`, `which`, `join` and `quote` are callable, and `patch`/`record` are blocks",
                 "use one of these functions, a data key, or remove the tag",
             ));
         }
@@ -448,54 +384,7 @@ fn check_param(spell: &str, param: &Parameter, at: (usize, usize)) -> Result<(),
     }
 }
 
-fn check_patch<'a>(
-    spell: &str,
-    block: &'a HelperTemplate,
-    at: (usize, usize),
-    next_seal: &mut usize,
-) -> Result<BlockSpec<'a>, Error> {
-    check_patch_shape(spell, block, at)?;
-    let (selector, name) = parse_patch(spell, block, at)?;
-    let body = block.template.as_ref().expect("a block always has a body");
-    let body = if body.elements.iter().any(is_seal_element) {
-        *next_seal += 1;
-        BodySpec::Seal(exclusive_seal(spell, &body.elements, body, *next_seal)?)
-    } else {
-        check_nodes(spell, &body.elements, body)?;
-        BodySpec::Text(body)
-    };
-    Ok(BlockSpec { name, selector, body })
-}
-
-/// "Only" is about bytes and nodes together: a non-empty `raw` is bytes that belong to the
-/// container, and a comment or expression is a node whose source would make `edit`'s slicing and
-/// `absorb`'s hole disagree. A zero-byte `raw` is allowed because standalone trimming produces
-/// one beside a seal on its own line without adding a byte.
-fn exclusive_seal(
-    spell: &str,
-    elements: &[TemplateElement],
-    owner: &Template,
-    ordinal: usize,
-) -> Result<SealSite, Error> {
-    let mut found = None;
-    for (index, element) in elements.iter().enumerate() {
-        let at = position(owner, index);
-        match element {
-            TemplateElement::RawString(text) if text.is_empty() => {}
-            TemplateElement::HelperBlock(block) if is_seal(block) => {
-                if found.is_some() {
-                    return Err(second_seal(spell, at));
-                }
-                found = Some(check_seal(spell, block, at, ordinal)?);
-            }
-            _ => return Err(seal_not_exclusive(spell, at)),
-        }
-    }
-    Ok(found.expect("the caller saw a seal element"))
-}
-
-/// One seal block: no arguments, a body of literal base64, and a decoded ciphertext or `None`
-/// when the placeholder is empty.
+/// One argument-free local seal with canonical ciphertext, or an unfilled empty body.
 fn check_seal(
     spell: &str,
     block: &HelperTemplate,
@@ -527,7 +416,7 @@ fn check_seal(
 }
 
 /// The source determines a body's reverse capability before target bytes are observed.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Capture {
     Local,
     Shared(Binding),
@@ -543,26 +432,31 @@ impl Capture {
     }
 }
 
-/// A patch declaration and the source span used when writing its body back.
+/// One located declaration and the source spans needed for capture and reconstruction.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct SourceBlock {
     pub(crate) block: Block,
     pub(crate) span: Range<usize>,
     pub(crate) capture: Capture,
+    pub(crate) declaration: Range<usize>,
+    pub(crate) content: Range<usize>,
+    pub(crate) template: Option<Template>,
 }
 
 /// A validated source and the spans a write-back operation can replace.
 pub(crate) enum SourceLayout {
     Plain,
-    Template(Option<Binding>),
+    Template { binding: Option<Binding>, template: Template },
     Sealed(SealSite, Range<usize>),
-    Patch(Vec<SourceBlock>),
+    Fragments(Vec<SourceBlock>),
+    Document(Document),
 }
 
 impl SourceLayout {
     pub(crate) fn into_seals(self) -> Vec<(SealSite, Range<usize>)> {
         match self {
             Self::Sealed(site, span) => vec![(site, span)],
-            Self::Patch(blocks) => blocks
+            Self::Fragments(blocks) | Self::Document(Document { blocks, .. }) => blocks
                 .into_iter()
                 .filter_map(|patch| {
                     patch
@@ -577,88 +471,26 @@ impl SourceLayout {
 }
 
 pub(crate) fn source_layout(spell: &str, source: &[u8]) -> Result<SourceLayout, Error> {
-    let Some(template) = parse_source(spell, source)? else {
-        return Ok(SourceLayout::Plain);
-    };
-    match source_form(spell, source, &template)? {
-        SourceForm::Text if has_expressions(&template) => {
-            Ok(SourceLayout::Template(binding(&template)))
-        }
-        SourceForm::Text => Ok(SourceLayout::Plain),
-        SourceForm::Sealed(site) => {
-            let tags = lexical::tags(source, lexical::Escapes::Grammar);
-            let mut spans = body_spans(source, &tags, "seal");
-            if spans.len() != 1 {
-                return Err(collection_error(spell, "matching seal tags"));
-            }
-            Ok(SourceLayout::Sealed(site, spans.remove(0)))
-        }
-        SourceForm::Patch(specs) => source_blocks(spell, source, specs).map(SourceLayout::Patch),
-    }
+    source::layout(spell, source)
 }
 
-fn source_blocks(
+pub(crate) fn record_source(
     spell: &str,
     source: &[u8],
-    specs: Vec<BlockSpec<'_>>,
-) -> Result<Vec<SourceBlock>, Error> {
-    let tags = lexical::tags(source, lexical::Escapes::Grammar);
-    let spans = body_spans(source, &tags, "patch");
-    let seals = body_spans(source, &tags, "seal");
-    if specs.len() != spans.len() {
-        return Err(collection_error(spell, "matching patch tags"));
+    blocks: &[SourceBlock],
+    target: &[u8],
+    whole: bool,
+) -> Result<Vec<u8>, Error> {
+    source::record_source(spell, source, blocks, target, whole)
+}
+
+impl SourceLayout {
+    pub(crate) fn blocks(&self) -> Option<&[SourceBlock]> {
+        match self {
+            Self::Fragments(blocks) | Self::Document(Document { blocks, .. }) => Some(blocks),
+            _ => None,
+        }
     }
-    specs
-        .into_iter()
-        .zip(spans)
-        .enumerate()
-        .map(|(index, (spec, span))| {
-            let bound = match &spec.body {
-                BodySpec::Text(body) => binding(body),
-                BodySpec::Seal(_) => None,
-            };
-            let (body, seal, span, writable) = match spec.body {
-                BodySpec::Text(body) => {
-                    let mut literal = Vec::new();
-                    let mut writable = true;
-                    for element in &body.elements {
-                        match element {
-                            TemplateElement::RawString(text) => {
-                                literal.extend_from_slice(text.as_bytes())
-                            }
-                            _ => {
-                                literal.clear();
-                                writable = false;
-                                break;
-                            }
-                        }
-                    }
-                    (literal, None, span, writable)
-                }
-                BodySpec::Seal(site) => {
-                    let span = seals
-                        .get(site.seal - 1)
-                        .ok_or_else(|| collection_error(spell, "matching seal tags"))?;
-                    (site.body, Some(site.seal), span.clone(), true)
-                }
-            };
-            Ok(SourceBlock {
-                block: Block {
-                    index: index + 1,
-                    name: spec.name,
-                    selector: spec.selector,
-                    body,
-                    seal,
-                },
-                span,
-                capture: if writable {
-                    Capture::Local
-                } else {
-                    bound.map_or(Capture::Generated, Capture::Shared)
-                },
-            })
-        })
-        .collect()
 }
 
 pub(crate) fn collection_error(spell: &str, missing: &str) -> Error {
@@ -679,27 +511,10 @@ pub(crate) fn starts_seal(source: &[u8]) -> bool {
 
 pub(crate) fn has_seal(source: &[u8]) -> bool {
     starts_seal(source)
-        || lexical::tags(source, lexical::Escapes::Grammar).iter().any(|tag| {
+        || lexical::tags(source).iter().any(|tag| {
             block_name(tag.inner(source))
                 .is_some_and(|(opening, name, _)| opening && name == b"seal")
         })
-}
-
-fn body_spans(source: &[u8], tags: &[lexical::Tag], name: &str) -> Vec<Range<usize>> {
-    let mut spans = Vec::new();
-    let mut open = None;
-    for tag in tags {
-        match block_tag(tag.inner(source), name) {
-            Some(true) => open = Some(tag.close + 2),
-            Some(false) => {
-                if let Some(start) = open.take() {
-                    spans.push(start..tag.open);
-                }
-            }
-            None => {}
-        }
-    }
-    spans
 }
 
 /// The byte spans of the seal bodies in `source`, in source order.
@@ -711,7 +526,7 @@ fn body_spans(source: &[u8], tags: &[lexical::Tag], name: &str) -> Vec<Range<usi
 pub(crate) fn seal_spans(source: &[u8]) -> Option<Vec<std::ops::Range<usize>>> {
     let mut spans = Vec::new();
     let mut open: Option<usize> = None;
-    for tag in lexical::tags(source, lexical::Escapes::Wire) {
+    for tag in lexical::tags(source) {
         match block_tag(tag.inner(source), "seal") {
             Some(true) => {
                 if open.is_some() {
@@ -768,46 +583,16 @@ fn is_name(byte: u8) -> bool {
 
 /// Encodes a whole-file literal. Binary files bypass template parsing in both directions.
 pub(crate) fn literal_source(spell: &str, mut target: Vec<u8>) -> Result<Vec<u8>, Error> {
-    if parsable(&target).is_some() {
-        target = escape(spell, &target)?;
+    if std::str::from_utf8(&target).is_ok() && target.windows(2).any(|v| v == b"{{") {
+        target = source::encode_literal(spell, &target, false)?;
     }
     Ok(target)
 }
 
-/// Reverse encoding for a text hole. The grammar consumes `\{{{{` as one escape, so
-/// an opening brace run is written in groups of four, then two or three, then any single brace.
-///
-/// The one target byte sequence with no source spelling is a backslash immediately before `{{`:
-/// one backslash is consumed and two or more become a real tag. A non-UTF-8 target that contains
-/// `{{` has the same problem one level up — its source would not be parsed as a template — so it
-/// is refused rather than written as bytes that the next `apply` would copy verbatim.
+/// Encode literal bytes immediately before an active closing tag. Backslash parity keeps
+/// literal openings and trailing backslashes reversible without evaluating captured text.
 pub fn escape(spell: &str, target: &[u8]) -> Result<Vec<u8>, Error> {
-    let mut encoded = Vec::with_capacity(target.len());
-    let mut offset = 0;
-    while offset < target.len() {
-        let rest = &target[offset..];
-        if rest.starts_with(b"\\{{") {
-            return Err(backslash_tag(spell, offset, target));
-        }
-        let count = if rest.starts_with(b"{{{{") {
-            4
-        } else if rest.starts_with(b"{{{") {
-            3
-        } else if rest.starts_with(b"{{") {
-            2
-        } else {
-            1
-        };
-        if count > 1 {
-            encoded.push(b'\\');
-        }
-        encoded.extend_from_slice(&rest[..count]);
-        offset += count;
-    }
-    if encoded.len() != target.len() && std::str::from_utf8(&encoded).is_err() {
-        return Err(binary_template(spell));
-    }
-    Ok(encoded)
+    source::encode_literal(spell, target, true)
 }
 
 fn check_patch_shape(spell: &str, block: &HelperTemplate, at: (usize, usize)) -> Result<(), Error> {
@@ -830,84 +615,6 @@ fn check_patch_shape(spell: &str, block: &HelperTemplate, at: (usize, usize)) ->
         ));
     }
     Ok(())
-}
-
-fn parse_patch(
-    spell: &str,
-    block: &HelperTemplate,
-    at: (usize, usize),
-) -> Result<(Selector, Option<String>), Error> {
-    let invalid = |current: &str| {
-        forbidden(
-            spell,
-            at,
-            "one valid patch selector",
-            current,
-            "use patch \"line\" prefix=... [insert_before=...] or patch \"range\" with after/before for text and after_line/before_line for line prefixes",
-        )
-    };
-    let [mode] = block.params.as_slice() else {
-        return Err(invalid("patch needs a single mode: line or range"));
-    };
-    let mode = literal_text(mode).ok_or_else(|| invalid("the mode must be a string literal"))?;
-    let mut values = std::collections::BTreeMap::new();
-    for (key, param) in &block.hash {
-        if !matches!(
-            key.as_str(),
-            "after" | "before" | "after_line" | "before_line" | "prefix" | "insert_before" | "name"
-        ) {
-            return Err(invalid(&format!("unknown patch parameter {key}")));
-        }
-        let value = literal_text(param)
-            .filter(|text| !text.is_empty())
-            .ok_or_else(|| invalid(&format!("{key} needs a non-empty string literal")))?;
-        values.insert(key.as_str(), value);
-    }
-    let name = values.remove("name");
-    if name.as_ref().is_some_and(|text| {
-        !text.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-    }) {
-        return Err(invalid("name uses ASCII letters, digits, underscores, or hyphens"));
-    }
-    let mut edge = |text, line| match (values.remove(text), values.remove(line)) {
-        (None, None) => Ok(None),
-        (Some(text), None) => Ok(Some(Boundary::Text(text))),
-        (None, Some(text)) => LinePrefix::new(text)
-            .map(|prefix| Some(Boundary::Line(prefix)))
-            .map_err(|reason| invalid(&format!("{line}: {reason}"))),
-        _ => Err(invalid("choose only one boundary unit on each side")),
-    };
-    let bounds =
-        Bounds { after: edge("after", "after_line")?, before: edge("before", "before_line")? };
-    if bounds.after.is_some() && bounds.after == bounds.before {
-        return Err(invalid("after and before must be distinct"));
-    }
-    let selector = match mode.as_str() {
-        "range" => {
-            if !values.is_empty() {
-                return Err(invalid("range does not accept prefix or insert_before"));
-            }
-            if bounds.after.is_none() && bounds.before.is_none() {
-                return Err(invalid("range needs at least one boundary"));
-            }
-            Selector::Range(bounds)
-        }
-        "line" => {
-            let prefix = values.remove("prefix").ok_or_else(|| invalid("line needs a prefix"))?;
-            let prefix = LinePrefix::new(prefix).map_err(invalid)?;
-            let insert_before =
-                values.remove("insert_before").map(LinePrefix::new).transpose().map_err(invalid)?;
-            if insert_before.as_ref().is_some_and(|text| {
-                text.as_str().starts_with(prefix.as_str())
-                    || prefix.as_str().starts_with(text.as_str())
-            }) {
-                return Err(invalid("insert_before needs a distinct line prefix"));
-            }
-            Selector::Line { prefix, bounds, insert_before }
-        }
-        _ => return Err(invalid("choose line or range and use its supported parameters")),
-    };
-    Ok((selector, name))
 }
 
 fn literal_text(param: &Parameter) -> Option<String> {
@@ -1013,15 +720,6 @@ fn seal_with_arguments(spell: &str, at: (usize, usize), seal: usize) -> Error {
         .into()
 }
 
-fn second_seal(spell: &str, at: (usize, usize)) -> Error {
-    Diag::new(Code::R1, spell)
-        .missing("at most one seal per container")
-        .current(format!("line {}, column {}: a second seal in the same container", at.0, at.1))
-        .why("two seals would each claim the container's whole bytes, and neither could say which")
-        .fix("keep one seal, or move the other into its own patch block")
-        .into()
-}
-
 fn seal_not_exclusive(spell: &str, at: (usize, usize)) -> Error {
     Diag::new(Code::R1, spell)
         .missing("a container that holds only the seal")
@@ -1054,18 +752,6 @@ fn seal_body_not_base64(spell: &str, at: (usize, usize), seal: usize, text: &[u8
         .into()
 }
 
-fn backslash_tag(spell: &str, offset: usize, target: &[u8]) -> Error {
-    let (line, column) = line_column(target, offset);
-    Diag::new(Code::Ab1, spell)
-        .missing("a source spelling of the target bytes")
-        .current(format!(
-            "line {line}, column {column}: a backslash immediately before `{{` at byte {offset}"
-        ))
-        .why("one backslash is consumed and two or more become a real tag, so no source can produce `\\{{`")
-        .fix("change the target bytes, or store the entry in a form that does not start with a backslash")
-        .into()
-}
-
 fn binary_template(spell: &str) -> Error {
     Diag::new(Code::Ab1, spell)
         .missing("a UTF-8 source that can hold this target")
@@ -1073,20 +759,6 @@ fn binary_template(spell: &str) -> Error {
         .why("a non-UTF-8 source is copied byte for byte, so a backslash added for `{{` would not be consumed")
         .fix("change the target bytes, or keep the entry out of the repository")
         .into()
-}
-
-fn line_column(bytes: &[u8], offset: usize) -> (usize, usize) {
-    let mut line = 1;
-    let mut column = 1;
-    for byte in &bytes[..offset] {
-        if *byte == b'\n' {
-            line += 1;
-            column = 1;
-        } else {
-            column += 1;
-        }
-    }
-    (line, column)
 }
 
 #[cfg(test)]
@@ -1118,7 +790,10 @@ mod tests {
     fn whole(renderer: &Renderer, source: &str) -> Vec<u8> {
         match renderer.render("home/x", source.as_bytes()) {
             Ok(Rendered::Whole(bytes)) => bytes,
-            Ok(Rendered::Private(_)) | Ok(Rendered::Sealed(_)) | Ok(Rendered::Patch(_)) => {
+            Ok(Rendered::Private(_))
+            | Ok(Rendered::Sealed(_))
+            | Ok(Rendered::Fragments(_))
+            | Ok(Rendered::Document(_)) => {
                 panic!("expected the whole form")
             }
             Err(err) => panic!("{err:?}"),
@@ -1127,8 +802,11 @@ mod tests {
 
     fn blocks(renderer: &Renderer, source: &str) -> Vec<Block> {
         match renderer.render("home/x", source.as_bytes()) {
-            Ok(Rendered::Patch(blocks)) => blocks,
-            Ok(Rendered::Private(_)) | Ok(Rendered::Whole(_)) | Ok(Rendered::Sealed(_)) => {
+            Ok(Rendered::Fragments(blocks)) => blocks,
+            Ok(Rendered::Private(_))
+            | Ok(Rendered::Whole(_))
+            | Ok(Rendered::Sealed(_))
+            | Ok(Rendered::Document(_)) => {
                 panic!("expected the patch form")
             }
             Err(err) => panic!("{err:?}"),
@@ -1150,6 +828,17 @@ mod tests {
     }
 
     // --- form and passthrough ------------------------------------------------------------------
+
+    #[test]
+    fn private_debug_redacts_the_entire_fragment_collection() {
+        for source in [
+            "{{#seal}}AAAA{{/seal}}",
+            "{{#record prefix=\"token=\"}}{{#seal}}AAAA{{/seal}}{{/record}}\n{{#patch prefix=\"x=\"}}public{{/patch}}",
+        ] {
+            let rendered = plain().render("home/x", source.as_bytes()).unwrap();
+            assert_eq!(format!("{rendered:?}"), "Private");
+        }
+    }
 
     #[test]
     fn a_source_without_double_braces_is_copied_byte_for_byte() {
@@ -1185,7 +874,10 @@ mod tests {
         let renderer = plain();
         match renderer.render("home/x", b"{{! note }}").unwrap() {
             Rendered::Whole(bytes) => assert_eq!(bytes, b""),
-            Rendered::Private(_) | Rendered::Sealed(_) | Rendered::Patch(_) => {
+            Rendered::Private(_)
+            | Rendered::Sealed(_)
+            | Rendered::Document(_)
+            | Rendered::Fragments(_) => {
                 panic!("a comment does not make a seal or a patch file")
             }
         }
@@ -1315,7 +1007,7 @@ mod tests {
         let renderer = with_data(&[("x", "X")]);
         let blocks = blocks(
             &renderer,
-            "head\n{{#patch \"range\" after=\"A\" before=\"B\"}}\nbody {{x}}\n{{/patch}}\n{{#patch \"range\" after=\"B\" before=\"C\"}}b2{{/patch}}\ntail\n",
+            "{{#patch after=\"A\" before=\"B\"}}\nbody {{x}}\n{{/patch}}\n{{#patch after=\"B\" before=\"C\"}}b2{{/patch}}\n",
         );
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0].index, 1);
@@ -1326,21 +1018,19 @@ mod tests {
 
     #[test]
     fn a_tag_outside_a_patch_block_is_refused() {
-        let err =
-            refused(&plain(), "{{x}}{{#patch \"range\" after=\"A\" before=\"B\"}}b{{/patch}}");
+        let err = refused(&plain(), "{{x}}{{#patch after=\"A\" before=\"B\"}}b{{/patch}}");
         assert!(err.to_string().contains("outside any `patch` block"));
     }
 
     #[test]
-    fn indentation_before_a_standalone_close_tag_is_not_body() {
-        let blocks =
-            blocks(&plain(), "{{#patch \"range\" after=\"A\" before=\"B\"}}\nbody\n  {{/patch}}\n");
-        assert_eq!(blocks[0].body, b"body\n");
+    fn block_metadata_preserves_body_indentation() {
+        let blocks = blocks(&plain(), "{{#patch after=\"A\" before=\"B\"}}\nbody\n  {{/patch}}\n");
+        assert_eq!(blocks[0].body, b"body\n  ");
     }
 
     #[test]
     fn an_empty_between_body_clears_the_range() {
-        let blocks = blocks(&plain(), "{{#patch \"range\" after=\"A\" before=\"B\"}}{{/patch}}");
+        let blocks = blocks(&plain(), "{{#patch after=\"A\" before=\"B\"}}{{/patch}}");
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].body, b"");
     }
@@ -1349,8 +1039,8 @@ mod tests {
     fn old_patch_parameters_are_refused() {
         for source in [
             r#"{{#patch at="A" to="B" done="C"}}b{{/patch}}"#,
-            r#"{{#patch after="A" before="B"}}b{{/patch}}"#,
-            r#"{{#patch "range" after="A" before="B" from="a"}}b{{/patch}}"#,
+            r#"{{#patch "line" prefix="x="}}b{{/patch}}"#,
+            r#"{{#patch after="A" before="B" from="a"}}b{{/patch}}"#,
         ] {
             assert_eq!(refused(&plain(), source).code(), Code::R1);
         }
@@ -1359,22 +1049,20 @@ mod tests {
     #[test]
     fn a_body_that_renders_empty_is_pa1() {
         let renderer = with_data(&[("x", "")]);
-        let err =
-            refused(&renderer, "{{#patch \"range\" after=\"A\" before=\"B\"}}{{x}}{{/patch}}");
+        let err = refused(&renderer, "{{#patch after=\"A\" before=\"B\"}}{{x}}{{/patch}}");
         assert_eq!(err.code(), Code::Pa1);
         assert!(err.to_string().contains("patch block 1"));
     }
 
     #[test]
-    fn a_body_that_is_only_a_newline_renders_empty_and_is_pa1() {
-        let err = refused(&plain(), "{{#patch \"range\" after=\"A\" before=\"B\"}}\n{{/patch}}");
-        assert_eq!(err.code(), Code::Pa1);
+    fn a_metadata_separator_without_content_is_an_explicit_empty_body() {
+        let blocks = blocks(&plain(), "{{#patch after=\"A\" before=\"B\"}}\n{{/patch}}");
+        assert!(blocks[0].body.is_empty());
     }
 
     #[test]
     fn a_patch_body_may_hold_a_comment() {
-        let blocks =
-            blocks(&plain(), "{{#patch \"range\" after=\"A\" before=\"B\"}}{{! note }}b{{/patch}}");
+        let blocks = blocks(&plain(), "{{#patch after=\"A\" before=\"B\"}}{{! note }}b{{/patch}}");
         assert_eq!(blocks[0].body, b"b");
     }
 
@@ -1382,7 +1070,7 @@ mod tests {
     fn a_patch_block_cannot_nest() {
         let err = refused(
             &plain(),
-            "{{#patch \"range\" after=\"A\" before=\"B\"}}{{#patch \"range\" after=\"B\" before=\"C\"}}b{{/patch}}{{/patch}}",
+            "{{#patch after=\"A\" before=\"B\"}}{{#patch after=\"B\" before=\"C\"}}b{{/patch}}{{/patch}}",
         );
         assert!(err.to_string().contains("cannot nest"));
     }
@@ -1400,12 +1088,7 @@ mod tests {
 
     #[test]
     fn a_seal_beside_any_other_node_or_byte_is_r1() {
-        for source in [
-            "x{{#seal}}AAAA{{/seal}}",
-            "{{#seal}}AAAA{{/seal}}\n",
-            "{{! note }}{{#seal}}AAAA{{/seal}}",
-            "{{x}}{{#seal}}AAAA{{/seal}}",
-        ] {
+        for source in ["x{{#seal}}AAAA{{/seal}}", "{{x}}{{#seal}}AAAA{{/seal}}"] {
             let err = refused(&plain(), source);
             assert_eq!(err.code(), Code::R1, "{source:?}");
             assert!(err.to_string().contains("shares the seal"), "{source:?}");
@@ -1452,10 +1135,8 @@ mod tests {
 
     #[test]
     fn a_patch_body_seal_carries_its_interval() {
-        let blocks = blocks(
-            &plain(),
-            "{{#patch \"range\" after=\"A\" before=\"B\"}}{{#seal}}AAAA{{/seal}}{{/patch}}",
-        );
+        let blocks =
+            blocks(&plain(), "{{#patch after=\"A\" before=\"B\"}}{{#seal}}AAAA{{/seal}}{{/patch}}");
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].seal, Some(1));
         assert_eq!(blocks[0].body, vec![0, 0, 0]);
@@ -1465,9 +1146,9 @@ mod tests {
     fn seals_are_numbered_across_blocks_and_text_bodies_have_no_marker() {
         let blocks = blocks(
             &plain(),
-            "{{#patch \"range\" after=\"A\" before=\"B\"}}{{#seal}}AAAA{{/seal}}{{/patch}}\n\
-             {{#patch \"line\" prefix=\"C:\"}}text{{/patch}}\n\
-             {{#patch \"range\" after=\"D\" before=\"E\"}}{{#seal}}AAAA{{/seal}}{{/patch}}\n",
+            "{{#patch after=\"A\" before=\"B\"}}{{#seal}}AAAA{{/seal}}{{/patch}}\n\
+             {{#patch prefix=\"C:\"}}text{{/patch}}\n\
+             {{#patch after=\"D\" before=\"E\"}}{{#seal}}AAAA{{/seal}}{{/patch}}\n",
         );
         assert_eq!(blocks[0].seal, Some(1));
         assert_eq!(blocks[1].seal, None);
@@ -1478,7 +1159,7 @@ mod tests {
     fn text_beside_a_patch_seal_is_r1() {
         let err = refused(
             &plain(),
-            "{{#patch \"range\" after=\"A\" before=\"B\"}}x{{#seal}}AAAA{{/seal}}{{/patch}}",
+            "{{#patch after=\"A\" before=\"B\"}}x{{#seal}}AAAA{{/seal}}{{/patch}}",
         );
         assert!(err.to_string().contains("shares the seal"));
     }
@@ -1490,7 +1171,10 @@ mod tests {
         for text in [&b"no tags\n"[..], &b"\xff{{x"[..], &b"\\{{x}}\n"[..]] {
             assert!(matches!(source_layout("home/x", text).unwrap(), SourceLayout::Plain));
         }
-        assert!(matches!(source_layout("home/x", b"{{x}}\n").unwrap(), SourceLayout::Template(_)));
+        assert!(matches!(
+            source_layout("home/x", b"{{x}}\n").unwrap(),
+            SourceLayout::Template { .. }
+        ));
     }
 
     #[test]
@@ -1504,9 +1188,9 @@ mod tests {
 
     #[test]
     fn layout_lists_patch_seal_sites_in_source_order() {
-        let source = b"{{#patch \"range\" after=\"A\" before=\"B\"}}text{{/patch}}\n\
-              {{#patch \"range\" after=\"B\" before=\"C\"}}{{#seal}}AAAA{{/seal}}{{/patch}}\n\
-              {{#patch \"range\" after=\"D\" before=\"E\"}}{{#seal}}{{/seal}}{{/patch}}\n";
+        let source = b"{{#patch after=\"A\" before=\"B\"}}text{{/patch}}\n\
+              {{#patch after=\"B\" before=\"C\"}}{{#seal}}AAAA{{/seal}}{{/patch}}\n\
+              {{#patch after=\"D\" before=\"E\"}}{{#seal}}{{/seal}}{{/patch}}\n";
         let sites = source_layout("home/x", source).unwrap().into_seals();
         assert_eq!(sites.len(), 2);
         assert_eq!(sites[0].0, SealSite { seal: 1, body: vec![0, 0, 0] });
@@ -1519,12 +1203,11 @@ mod tests {
     fn layout_checks_structure_without_evaluating_data() {
         assert!(matches!(
             source_layout("home/x", b"{{missing}}").unwrap(),
-            SourceLayout::Template(_)
+            SourceLayout::Template { .. }
         ));
         let layout =
-            source_layout("home/x", b"{{#patch \"range\" after=\"A\" before=\"B\"}}b{{/patch}}")
-                .unwrap();
-        assert!(matches!(&layout, SourceLayout::Patch(_)));
+            source_layout("home/x", b"{{#patch after=\"A\" before=\"B\"}}b{{/patch}}").unwrap();
+        assert!(matches!(&layout, SourceLayout::Fragments(_)));
         assert!(layout.into_seals().is_empty());
     }
 
@@ -1555,16 +1238,11 @@ mod tests {
         }
     }
 
-    /// `\{{` is the one byte sequence with no source: the backslash is consumed by the escape
-    /// and two backslashes would become a real tag.
     #[test]
-    fn a_backslash_before_a_tag_has_no_source_spelling() {
-        let err = match escape("home/x", b"a\n\\{{b") {
-            Err(Error::Diag(diag)) => diag,
-            other => panic!("expected one diagnostic, got {other:?}"),
-        };
-        assert_eq!(err.code(), Code::Ab1);
-        assert!(err.to_string().contains("line 2, column 1"), "{err}");
+    fn a_backslash_before_a_literal_tag_has_a_source_spelling() {
+        let target = b"a\n\\{{b";
+        let encoded = literal_source("home/x", target.to_vec()).unwrap();
+        assert_eq!(whole(&plain(), std::str::from_utf8(&encoded).unwrap()), target);
     }
 
     #[test]

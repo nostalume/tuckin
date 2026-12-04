@@ -68,12 +68,17 @@ pub(crate) fn change_seals(
     let source = read_source(root, path)?;
     let layout = content::source_layout(path, &source)?;
     let patch = match &layout {
-        SourceLayout::Patch(blocks) => Some(selected_patch(path, blocks, name.as_deref())?),
+        SourceLayout::Fragments(blocks)
+        | SourceLayout::Document(content::Document { blocks, .. }) => {
+            Some(selected_fragment(path, blocks, name.as_deref())?)
+        }
         _ => None,
     };
     let selected = match &layout {
-        SourceLayout::Template(Some(binding)) if name.is_none() => Some((binding, None)),
-        SourceLayout::Patch(_) => {
+        SourceLayout::Template { binding: Some(binding), .. } if name.is_none() => {
+            Some((binding, None))
+        }
+        SourceLayout::Fragments(_) | SourceLayout::Document(_) => {
             let patch = patch.expect("the selected patch");
             patch.capture.binding().map(|binding| (binding, Some(patch.block.index)))
         }
@@ -97,7 +102,7 @@ pub(crate) fn change_seals(
                 "{path}: use --seal without a name for a whole-file seal"
             )));
         }
-        SourceLayout::Patch(_) => {
+        SourceLayout::Fragments(_) | SourceLayout::Document(_) => {
             let patch = patch.expect("the selected patch");
             if !matches!(patch.capture, content::Capture::Local) {
                 return Err(content::collection_error(
@@ -111,7 +116,7 @@ pub(crate) fn change_seals(
                 old: patch.block.seal.map(|ordinal| (ordinal, patch.block.body.as_slice())),
             }
         }
-        _ => return Err(content::collection_error(path, "a whole-file seal or patch")),
+        _ => return Err(content::collection_error(path, "a whole-file seal or located fragment")),
     };
     let config = Config::load(root)?;
     let vault = Vault::configured(config.identity_file.as_ref());
@@ -165,7 +170,7 @@ pub(crate) fn change_seals(
     Ok(report)
 }
 
-fn selected_patch<'a>(
+fn selected_fragment<'a>(
     path: &str,
     blocks: &'a [content::SourceBlock],
     name: Option<&str>,
@@ -179,7 +184,7 @@ fn selected_patch<'a>(
             let names: Vec<_> =
                 blocks.iter().filter_map(|patch| patch.block.name.as_deref()).collect();
             let choice = if names.is_empty() {
-                "add name= to the chosen patch and use --seal=NAME".to_owned()
+                "add name= to the chosen fragment and use --seal=NAME".to_owned()
             } else {
                 format!(
                     "use --seal=NAME with {}",
@@ -187,7 +192,7 @@ fn selected_patch<'a>(
                 )
             };
             Error::bare(format!(
-                "{path}: select one patch; {choice}; use edit {path} for local seals"
+                "{path}: select one fragment; {choice}; use edit {path} for local seals"
             ))
         })
 }
@@ -207,7 +212,8 @@ pub(super) fn capture(
         .ok_or_else(|| Error::bare(format!("{}: target file is missing", entry.target)))?;
     let bytes = read_opened(&mut target, &entry.target, "target file")?;
     let range = match layout {
-        SourceLayout::Patch(patches) => {
+        SourceLayout::Fragments(patches)
+        | SourceLayout::Document(content::Document { blocks: patches, .. }) => {
             let index = index.expect("a selected patch");
             let ranges = patch::collect_ranges(
                 path,

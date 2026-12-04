@@ -1,10 +1,12 @@
 # tuckin
 
+本文介绍 Tuckin 0.3.0 的使用方法。
+
 [English](README.md)
 
 用一个仓库管理多台机器的 dotfiles。你可以部署整份配置，也可以只接管应用配置里的几行，并把敏感值加密后放进仓库。
 
-本指南对应 Tuckin 0.2.0。使用其他已安装版本时，请参考其标签下的 README。
+已安装发行版请参考对应标签下的 README。
 
 [安装](#install) · [部署第一个文件](#first) · [跨平台路径](#repository) · [标签](#templates) · [补丁](#patch) · [密封](#seals) · [脚本](#scripts) · [操作指南](docs/operations.zh-CN.md)
 
@@ -12,7 +14,7 @@
 
 ## 安装
 
-发行包支持 Windows x64、Linux x64 和 Apple Silicon macOS。[下载 v0.2.0](https://github.com/nostalume/tuckin/releases/tag/v0.2.0) · [从源码构建](#build)
+发行包支持 Windows x64、Linux x64 和 Apple Silicon macOS。[下载 v0.3.0](https://github.com/nostalume/tuckin/releases/tag/v0.3.0) · [从源码构建](#build)
 
 **Windows 上的 Scoop**
 
@@ -43,16 +45,16 @@ nix --extra-experimental-features 'nix-command flakes' profile add 'github:nosta
 
 **安装脚本**
 
-在脚本所在目录运行对应平台的命令。脚本会校验发行包，默认将程序安装到 `~/.local/bin`。[发行版 PowerShell 脚本](https://github.com/nostalume/tuckin/releases/download/v0.2.0/install.ps1) · [发行版 shell 脚本](https://github.com/nostalume/tuckin/releases/download/v0.2.0/install.sh)
+在脚本所在目录运行对应平台的命令。脚本会校验发行包，默认将程序安装到 `~/.local/bin`。[发行版 PowerShell 脚本](https://github.com/nostalume/tuckin/releases/download/v0.3.0/install.ps1) · [发行版 shell 脚本](https://github.com/nostalume/tuckin/releases/download/v0.3.0/install.sh)
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 v0.2.0
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 v0.3.0
 ```
 
 PowerShell 脚本会把默认安装目录加入用户 PATH。重新打开终端后运行 `tuckin --version`。也可用 `& "$HOME\.local\bin\tuckin.exe" --version` 直接确认。
 
 ```sh
-sh install.sh v0.2.0
+sh install.sh v0.3.0
 export PATH="$HOME/.local/bin:$PATH"
 tuckin --version
 ```
@@ -125,10 +127,22 @@ paths = ["home/@config/zed/**"]
 回到第一个练习。假设应用要自己保存缩放值，而你只想控制主题。保留主目录里的目标，把仓库的 `home/.tuckin-demo` 换成这一行。
 
 ```handlebars
-{{#patch "line" prefix="theme="}}dark{{/patch}}
+{{#patch prefix="theme="}}dark{{/patch}}
 ```
 
 运行 `tuckin diff --patch home/.tuckin-demo`。从整文件改为补丁会引入一个新管理范围，用 `tuckin apply --no-scripts --overwrite home/.tuckin-demo` 确认这次更新。目标里会出现 `theme=dark`，旁边仍是原来的 `zoom=125`。以后应用修改缩放，再次部署也只管理主题值。如果目标已有稳定的 `zoom=` 行，而主题行可能还没出现，可以在补丁头部加 `insert_before="zoom="`。管理多行时可用[两个标记之间的补丁](docs/spec.zh-CN.md#patch)。
+
+## 保存全文件，同时只管理几个设置
+
+软件会改变其他设置，但换机器时你可能仍希望恢复完整配置。保留上面的补丁，然后执行：
+
+```text
+tuckin absorb --whole home/.tuckin-demo
+```
+
+Tuckin 将声明周围的目标文本保存在 `{{#record}}…{{/record}}` 内。已有目标仍只应用 theme 补丁；目标缺失时才使用完整副本恢复。以后普通 `tuckin absorb home/.tuckin-demo` 同时刷新上下文和声明值；apply 不刷新保存的副本。
+
+只希望回收而不向运行中的软件强制写入某个值时，将定位片段写为 `record`。两种角色均可引用共享值或使用本地密封。完整回收前先填好全部敏感片段；未声明文本按普通文本保存。参见[完整记录操作](docs/operations.zh-CN.md#complete)。
 
 <a id="seals"></a>
 
@@ -161,7 +175,7 @@ webdav_password = { seal = "" }
 在 `~/.tuckin-demo-client.toml` 创建测试目标，内容为 `theme = "light"`。在仓库内创建 `home/.tuckin-demo-client.toml`，写入以下补丁。密码行缺失时插在主题前，之后再运行则更新该行。
 
 ```handlebars
-{{#patch "line" name="auth" prefix="password =" insert_before="theme ="}} {{quote webdav_password}}{{/patch}}
+{{#patch name="auth" prefix="password =" insert_before="theme ="}} {{quote webdav_password}}{{/patch}}
 ```
 
 再创建源文件 `home/.tuckin-demo-password`，只放一个引用：

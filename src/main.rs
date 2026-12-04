@@ -28,7 +28,7 @@ struct Cli {
 
 #[derive(Args)]
 struct SealArgs {
-    /// Fill a value; NAME selects a patch, or a data key when editing tuckin.toml
+    /// Fill a value; NAME selects a patch/record, or a data key when editing tuckin.toml
     #[arg(long, value_name = "NAME", require_equals = true, requires = "paths")]
     seal: Option<Option<String>>,
     /// Encrypt selected values again for the configured recipients
@@ -107,12 +107,12 @@ enum CliCmd {
             "Sealed sources use a private temporary directory. On Windows it needs local NTFS.\n",
             "Set EDITOR to a program that waits until you close the file.\n",
             "\n",
-            "--seal requires one exact file and configured recipients. NAME selects a patch\n",
+            "--seal requires one exact file and configured recipients. NAME selects a patch/record\n",
             "in a source or a data key in tuckin.toml. Simple references route to the actual\n",
             "definition. Input is the value before quote or fixed prefixes: nonempty hidden\n",
             "terminal input or raw stdin. Updating a filled seal needs its old identity.\n",
             "For multiline local seals, use ordinary edit or pipe exact bytes, including\n",
-            "any final newline the patch needs. Shared references stay as references in the editor.\n",
+            "any final newline the fragment needs. Shared references stay as references in the editor.\n",
             "\n",
             "--rekey alone preserves plaintext and encrypts it for the configured recipients.\n",
             "Omit PATH to include all seals: data layers, ignored sources and native archives.\n",
@@ -202,14 +202,17 @@ enum CliCmd {
         long_about = concat!(
             "Copy target contents back into existing repository sources. Omit PATH to include\n",
             "all active entries. Ordinary absorb collects whole literal files, filled seals\n",
-            "and representable patch bodies. It skips missing targets and unfilled seals.\n",
+            "and representable patch/record bodies. It skips missing targets and unfilled seals.\n",
             "Use diff --patch PATH to compare the two versions before collecting.\n",
+            "Use --whole with one exact file to save complete context for missing-file\n",
+            "restoration while preserving its patch scope on existing targets. Complete\n",
+            "recording requires every private slot to be filled first.\n",
             "\n",
             "Ordinary absorb preserves shared references and uses deployment records to\n",
             "collect local changes. Diverging consumers or missing baselines require an\n",
             "explicit input choice. --seal=NAME selects one target binding and writes its\n",
             "actual definition; quote and fixed prefixes are removed before encryption.\n",
-            "NAME is the patch name. Select a source with a target on this machine; use\n",
+            "NAME is the fragment name. Select a source with a target on this machine; use\n",
             "edit tuckin.toml --seal=KEY to supply a shared definition directly.\n",
             "\n",
             "--rekey collects selected active targets using current recipients, without\n",
@@ -217,11 +220,14 @@ enum CliCmd {
             "can change values. Omit PATH for all active entries; missing required recovery\n",
             "input stops preparation. Use edit --rekey to preserve repository plaintext.",
         ),
-        after_long_help = "Examples\n  tuckin absorb home/.gitconfig\n  tuckin absorb home/.config/scoop/config.json --seal=virustotal"
+        after_long_help = "Examples\n  tuckin absorb --whole home/.config/demo/config.json\n  tuckin absorb home/.gitconfig\n  tuckin absorb home/.config/scoop/config.json --seal=virustotal"
     )]
     Absorb {
         #[arg(value_name = "PATH", help = SELECTOR_HELP)]
         paths: Vec<String>,
+        /// Record complete context for one exact file without expanding its patch scope
+        #[arg(long, requires = "paths", conflicts_with_all = ["seal", "rekey"])]
+        whole: bool,
         #[command(flatten)]
         seals: SealArgs,
     },
@@ -248,7 +254,9 @@ impl From<CliCmd> for Cmd {
                 };
                 Cmd::Apply { paths, no_scripts, overwrite, output }
             }
-            CliCmd::Absorb { paths, seals } => Cmd::Absorb { paths, seals: seals.action() },
+            CliCmd::Absorb { paths, seals, whole } => {
+                Cmd::Absorb { paths, seals: seals.action(), whole }
+            }
         }
     }
 }

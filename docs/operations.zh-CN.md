@@ -2,7 +2,7 @@
 
 [English](operations.md) · [入门教程](../README.zh-CN.md) · [行为规范](spec.zh-CN.md)
 
-本指南对应 Tuckin 0.2.0。命令从 dotfiles 仓库运行，参数使用仓库源路径：`home/.config/demo/client.toml` 通常部署到 `~/.config/demo/client.toml`。平台映射可以改变实际位置，命令路径不变。
+本指南对应 Tuckin 0.3.0。命令从 dotfiles 仓库运行，参数使用仓库源路径：`home/.config/demo/client.toml` 通常部署到 `~/.config/demo/client.toml`。平台映射可以改变实际位置，命令路径不变。
 
 仓库保存你希望保留的内容。`apply` 把它写到本机，`absorb` 把本机修改收回仓库。编辑源文件或收集一个值都不会立即部署。以下使用演示文件和假数据。
 
@@ -16,7 +16,7 @@
 | 保存整个私密文件 | `tuckin add --encrypt home/.config/demo/private.txt` 创建加密源。 |
 | 只保存应用配置中的几个设置 | 为这些设置编写补丁源，其余内容继续由应用维护。 |
 
-`add` 要求目标已存在、源尚不存在。源已建立后，用 `absorb` 回收后续修改。补丁源也需要已有目标和所需标记，不能创建缺失的应用配置。
+`add` 要求目标已存在、源尚不存在。源已建立后，用 `absorb` 回收后续修改。纯片段源需要已有目标和所需标记；完整 record 可恢复缺失配置。
 
 创建密文前先配置收件人。没有旧秘密的新仓库可以运行 `tuckin init --key`：创建或复用私有身份，并在尚无收件人时绑定其公钥。恢复已有加密仓库时，应恢复原来的身份，新钥不能解开旧密文。私有身份及其备份放在 Git 外；详见[身份设置](spec.zh-CN.md#seals)。
 
@@ -58,7 +58,7 @@ tuckin apply --no-scripts --overwrite home/.config/demo/client.toml
 行补丁修改前缀之后的文本。字段可能缺失时，再指定插入锚点：
 
 ```handlebars
-{{#patch "line" prefix='"font_size":' insert_before='"theme":'}} 15,{{/patch}}
+{{#patch prefix='"font_size":' insert_before='"theme":'}} 15,{{/patch}}
 ```
 
 这会在唯一的 theme 行前插入缺失的字号行，以后则更新它。多个补丁可以使用同一锚点，缺失行按源顺序插入。缩进和行尾从锚点继承，不必写进前缀。
@@ -68,7 +68,7 @@ tuckin apply --no-scripts --overwrite home/.config/demo/client.toml
 前缀重复时，需要限定范围。用行边界限定搜索范围，不必写入缩进和行尾：
 
 ```handlebars
-{{#patch "line" prefix="enabled =" after_line="[terminal]" before_line="[editor]"}} true{{/patch}}
+{{#patch prefix="enabled =" after_line="[terminal]" before_line="[editor]"}} true{{/patch}}
 ```
 
 它修改 terminal 设置，保留同前缀的 editor 设置。行边界忽略前导空格和制表符，并处理 LF、CRLF。标记缺失或不唯一时操作停止，`--overwrite` 不能修复它们。需要精确文本位置（包括行内位置）时，使用 `after` 和 `before`。[补丁规范](spec.zh-CN.md#patch)说明精确匹配规则。
@@ -76,7 +76,7 @@ tuckin apply --no-scripts --overwrite home/.config/demo/client.toml
 只有明确接管整个区间时，才使用多行 `range` 正文；区间内以后增加的字段也会被替换。相邻字段仍应由应用维护时，保留逐行补丁。
 
 ```handlebars
-{{#patch "range" after_line="[managed]" before_line="[local]"}}
+{{#patch after_line="[managed]" before_line="[local]"}}
 theme = "dark"
 zoom = 125
 {{/patch}}
@@ -85,6 +85,35 @@ zoom = 125
 标记行保留，中间内容全部替换。`before_line` 前要保留正文末尾的换行。正文使用你写下的缩进和行尾。
 
 修改定位会改变接管范围。目标已匹配时，普通 apply 可确认新范围；否则先比较，再选择保留哪份内容。给补丁改名不会改变其范围和基线。
+
+<a id="complete"></a>
+
+## 保存完整上下文，同时保留软件修改
+
+需要分别决定保存什么用于恢复，以及在已有文件中修改什么。完整 record 保存全文件，内部 patch 决定写入范围，无需把所有字段都写成补丁。
+
+先为需要强制应用的设置编写 patch。保存其余文本前，将敏感值声明为有名称的本地密封或共享引用。由软件提供、只回收而不强制写入的私密值使用 record：
+
+```handlebars
+{{#record name="auth" prefix='"token":'}}{{#seal}}{{/seal}}{{/record}}
+{{#patch prefix='"theme":'}} "dark",{{/patch}}
+```
+
+示例要求已有 JSON 文件的两个字段各自独占一行。本地密封保存 token 的整个后缀，包括引号和标点。只想共享解码后的 token 时，改用共享定义及 ` {{quote api_token}},` 这样的正文。
+
+从可信目标填充私密片段，再完整记录：
+
+```text
+tuckin absorb home/.config/demo/client.json --seal=auth
+tuckin absorb --whole home/.config/demo/client.json
+tuckin diff --patch home/.config/demo/client.json
+```
+
+第二条命令创建完整 record 根并保留子声明。位置缺失、歧义或密文未填会在写源之前拒绝。未声明内容属于公开字面上下文，因此先声明所有需要保护的秘密。私密预览不显示内容。已有文件需要所有者专用访问保护时，首次预览可能显示 `repair`，执行 `apply --no-scripts FILE` 可落实该保护。
+
+对已有目标，apply 只强制应用 theme。普通 absorb 回收两个声明值及其余完整上下文，保留共享引用和未变化的密文。在另一台机器目标缺失时，apply 用完整上下文及当前定义恢复，并验证每个选择器恰好找到自身输出的值。只有纯片段源仍需先初始化软件配置。
+
+Diff 无差异表示没有待写入内容，不代表保存的 record 已包含软件的所有改动；使用 absorb 刷新。需要每次 apply 接管全文件时，将无参根 record 改成根 patch；全文件本地修改保护仍有效。改变根角色是显式改变写入范围，不是合并策略。
 
 ## 在多个文件中使用同一个私密值
 
@@ -98,7 +127,7 @@ api_token = { seal = "" }
 假设 TOML 客户端目标已有 `token =` 行，在 `home/.config/demo/client.toml` 写入：
 
 ```handlebars
-{{#patch "line" name="auth" prefix="token ="}} {{quote api_token}}{{/patch}}
+{{#patch name="auth" prefix="token ="}} {{quote api_token}}{{/patch}}
 ```
 
 在另一个源 `home/.config/demo/token.txt` 写入：
@@ -146,7 +175,7 @@ tuckin apply --no-scripts home/.config/demo/client.toml home/.config/demo/token.
 私密文件可以整文件加密；独立管理的文本区间可以使用本地密文。例如目标已有两个唯一的注释标记：
 
 ```handlebars
-{{#patch "range" name="private" after_line="# private:start" before_line="# private:end"}}{{#seal}}{{/seal}}{{/patch}}
+{{#patch name="private" after_line="# private:start" before_line="# private:end"}}{{#seal}}{{/seal}}{{/patch}}
 ```
 
 用 `tuckin absorb FILE --seal=private` 填充，`FILE` 换成该源路径。它捕获两个标记行之间的内容，包括内容行的行尾，标记行保留。本地密文接管整个正文；需要引用或 `quote` 这样的独立文本编码时，适合使用数据定义。

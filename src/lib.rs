@@ -44,7 +44,7 @@ pub enum Cmd {
     Diff { paths: Vec<String>, patch: bool },
     Status { paths: Vec<String> },
     Apply { paths: Vec<String>, no_scripts: bool, overwrite: bool, output: ApplyOutput },
-    Absorb { paths: Vec<String>, seals: Option<SealAction> },
+    Absorb { paths: Vec<String>, seals: Option<SealAction>, whole: bool },
 }
 
 /// Entry point used by the CLI. Results go to stdout and diagnostics to stderr.
@@ -64,11 +64,22 @@ pub fn run(cmd: Cmd) -> Result<ExitCode, Error> {
         Cmd::Apply { paths, no_scripts, overwrite, output } => {
             apply(&paths, no_scripts, overwrite, output)
         }
-        Cmd::Absorb { paths, seals } => written(|root| match seals {
-            Some(action) => {
-                writeback::change_seals(root, &paths, action, writeback::SealInput::Target)
+        Cmd::Absorb { paths, seals, whole } => written(|root| match (whole, seals) {
+            (true, None) => {
+                if paths.len() != 1 {
+                    return Err(Error::bare("--whole requires one exact source file"));
+                }
+                writeback::absorb_whole(root, &paths[0])
             }
-            None => writeback::absorb(root, &paths),
+            (true, Some(_)) => {
+                Err(Error::bare("--whole cannot combine with seal or rekey options"))
+            }
+            (false, seals) => match seals {
+                Some(action) => {
+                    writeback::change_seals(root, &paths, action, writeback::SealInput::Target)
+                }
+                None => writeback::absorb(root, &paths),
+            },
         }),
     }
 }

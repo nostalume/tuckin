@@ -77,7 +77,7 @@ pub(super) fn seal_shared(
     if let Some(binding) = binding {
         let rendered = binding.render(&value)?;
         if let Some(index) = index {
-            if let Some(SourceLayout::Patch(blocks)) = layout {
+            if let Some(blocks) = layout.and_then(SourceLayout::blocks) {
                 if rendered.is_empty() {
                     return Err(content::collection_error(path, "a representable patch body"));
                 }
@@ -103,7 +103,7 @@ pub(super) fn seal_shared(
 
 pub(super) fn rekey(root: &Path, selectors: &[String], input: SealInput) -> Result<String, Error> {
     if input == SealInput::Target {
-        return super::absorb_with(root, selectors, true);
+        return super::absorb_with(root, selectors, true, false);
     }
     let original = Config::source(root)?;
     let config = Config::parse(&original)?;

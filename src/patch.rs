@@ -255,6 +255,12 @@ struct Location<'a> {
     guards: Vec<Range<usize>>,
 }
 
+/// Rebuilding a document consumes its fixed prefix once; writes still own only the value.
+pub(crate) struct Located {
+    pub(crate) value: Range<usize>,
+    pub(crate) extent: Range<usize>,
+}
+
 struct PreparedPatch<'a> {
     block: &'a Block,
     body: Cow<'a, [u8]>,
@@ -275,7 +281,7 @@ pub(crate) fn patched_bytes<'a>(
 ) -> Result<Vec<u8>, Error> {
     let mut prepared = Vec::with_capacity(blocks.len());
     let mut errors = Vec::new();
-    for block in blocks {
+    for block in blocks.iter().filter(|block| block.role == crate::content::Role::Patch) {
         match open(block).and_then(|body| {
             block.selector.prepare_body(body).map_err(|reason| body_error(spell, block, reason))
         }) {
@@ -328,6 +334,18 @@ pub(crate) fn collect_ranges<'a>(
     target: &[u8],
     selected: &[usize],
 ) -> Result<Vec<Range<usize>>, Diag> {
+    Ok(collect_locations(spell, blocks, target, selected)?
+        .into_iter()
+        .map(|site| site.value)
+        .collect())
+}
+
+pub(crate) fn collect_locations<'a>(
+    spell: &str,
+    blocks: impl Iterator<Item = &'a Block>,
+    target: &[u8],
+    selected: &[usize],
+) -> Result<Vec<Located>, Diag> {
     let input = Target::new(target);
     let mut edits = blocks
         .map(|block| {
@@ -346,7 +364,21 @@ pub(crate) fn collect_ranges<'a>(
         .collect::<Result<Vec<_>, Diag>>()?;
     check_edits(spell, &mut edits)?;
     edits.sort_unstable_by_key(|edit| edit.block.index);
-    Ok(edits.into_iter().map(|edit| edit.location.site.range()).collect())
+    Ok(edits
+        .into_iter()
+        .map(|edit| {
+            let value = edit.location.site.range();
+            let extent = match &edit.block.selector {
+                Selector::Line { prefix, .. }
+                    if matches!(edit.location.site, Site::Existing(_)) =>
+                {
+                    value.start - prefix.as_str().len()..value.end
+                }
+                _ => value.clone(),
+            };
+            Located { value, extent }
+        })
+        .collect())
 }
 
 pub(crate) fn single_line(bytes: &[u8]) -> bool {
@@ -548,7 +580,7 @@ mod tests {
     use crate::content::{SourceLayout, source_layout};
 
     fn blocks(source: &str) -> Vec<Block> {
-        let SourceLayout::Patch(blocks) = source_layout("home/a", source.as_bytes()).unwrap()
+        let SourceLayout::Fragments(blocks) = source_layout("home/a", source.as_bytes()).unwrap()
         else {
             panic!("expected patches");
         };
@@ -597,6 +629,7 @@ mod tests {
                         }
                         for body in ["", "x", "x\n", "x\r\n", "\n", "one\ntwo\n"] {
                             let block = Block {
+                                role: crate::content::Role::Patch,
                                 index: 1,
                                 name: None,
                                 selector: Selector::Range(Bounds {
@@ -628,8 +661,8 @@ mod tests {
     #[test]
     fn scoped_lines_ignore_indentation_and_keep_unmanaged_contents() {
         let blocks = blocks(concat!(
-            "{{#patch \"line\" prefix=\"tabs=\" before_line=\"[python]\"}}true{{/patch}}\n",
-            "{{#patch \"line\" prefix=\"tabs=\" after_line=\"[python]\" before_line=\"[end]\"}}false{{/patch}}",
+            "{{#patch prefix=\"tabs=\" before_line=\"[python]\"}}true{{/patch}}\n",
+            "{{#patch prefix=\"tabs=\" after_line=\"[python]\" before_line=\"[end]\"}}false{{/patch}}",
         ));
         for ending in ["\n", "\r\n"] {
             for indent in ["", "    ", "\t", " \t"] {
@@ -649,14 +682,9 @@ mod tests {
     #[test]
     fn empty_field_empty_range_and_missing_line_have_distinct_authority() {
         for (source, target, existing, collectible) in [
-            (r#"{{#patch "line" prefix="x="}}new{{/patch}}"#, "x=\n", Some(&b""[..]), true),
-            (r#"{{#patch "range" after="<" before=">"}}new{{/patch}}"#, "<>", None, true),
-            (
-                r#"{{#patch "line" prefix="x=" insert_before="y="}}new{{/patch}}"#,
-                "y=\n",
-                None,
-                false,
-            ),
+            (r#"{{#patch prefix="x="}}new{{/patch}}"#, "x=\n", Some(&b""[..]), true),
+            (r#"{{#patch after="<" before=">"}}new{{/patch}}"#, "<>", None, true),
+            (r#"{{#patch prefix="x=" insert_before="y="}}new{{/patch}}"#, "y=\n", None, false),
         ] {
             let blocks = blocks(source);
             let mut observed = Vec::new();
@@ -679,9 +707,9 @@ mod tests {
     #[test]
     fn marker_suffixes_can_be_updated_without_destroying_their_line_boundaries() {
         let patches = blocks(concat!(
-            "{{#patch \"range\" after_line=\"START:\" before_line=\"END:\"}}\nnew\n{{/patch}}\n",
-            "{{#patch \"line\" prefix=\"START:\"}}left{{/patch}}\n",
-            "{{#patch \"line\" prefix=\"END:\"}}right{{/patch}}",
+            "{{#patch after_line=\"START:\" before_line=\"END:\"}}\nnew\n{{/patch}}\n",
+            "{{#patch prefix=\"START:\"}}left{{/patch}}\n",
+            "{{#patch prefix=\"END:\"}}right{{/patch}}",
         ));
         assert_eq!(
             apply(&patches, b"START:old\nold\nEND:old\n").unwrap(),
@@ -691,7 +719,7 @@ mod tests {
             .iter()
             .take(1)
             .cloned()
-            .chain(blocks(r#"{{#patch "range" after="START:" before="old\nEND:"}}{{/patch}}"#))
+            .chain(blocks(r#"{{#patch after="START:" before="old\nEND:"}}{{/patch}}"#))
             .collect::<Vec<_>>();
         assert!(apply(&destroying, b"START:old\nold\nEND:old\n").is_err());
     }
@@ -699,13 +727,13 @@ mod tests {
     #[test]
     fn same_position_line_insertions_keep_order_but_duplicate_range_owners_fail() {
         let lines = blocks(concat!(
-            "{{#patch \"line\" prefix=\"x=\" insert_before=\"local=\"}}1{{/patch}}\n",
-            "{{#patch \"line\" prefix=\"y=\" insert_before=\"local=\"}}2{{/patch}}",
+            "{{#patch prefix=\"x=\" insert_before=\"local=\"}}1{{/patch}}\n",
+            "{{#patch prefix=\"y=\" insert_before=\"local=\"}}2{{/patch}}",
         ));
         assert_eq!(apply(&lines, b"\tlocal=42\r\n").unwrap(), b"\tx=1\r\n\ty=2\r\n\tlocal=42\r\n");
         let ranges = blocks(concat!(
-            "{{#patch \"range\" after_line=\"START\" before_line=\"END\"}}\na\n{{/patch}}\n",
-            "{{#patch \"range\" after_line=\"START\" before_line=\"END\"}}\nb\n{{/patch}}",
+            "{{#patch after_line=\"START\" before_line=\"END\"}}\na\n{{/patch}}\n",
+            "{{#patch after_line=\"START\" before_line=\"END\"}}\nb\n{{/patch}}",
         ));
         assert!(apply(&ranges, b"START\nEND\n").is_err());
     }
@@ -716,12 +744,12 @@ mod tests {
             r#"{{#patch "between" after="A" before="B"}}x{{/patch}}"#,
             r#"{{#patch "lines" after_line="A" before_line="B"}}x{{/patch}}"#,
             r#"{{#patch "range"}}x{{/patch}}"#,
-            r#"{{#patch "line" after_line="A"}}x{{/patch}}"#,
-            r#"{{#patch "range" after="A" after_line="A"}}x{{/patch}}"#,
-            r#"{{#patch "range" before="B" before_line="B"}}x{{/patch}}"#,
-            r#"{{#patch "range" prefix="x" before="B"}}x{{/patch}}"#,
-            r#"{{#patch "range" before_line="\tB"}}x{{/patch}}"#,
-            r#"{{#patch "range" after_line="A\n"}}x{{/patch}}"#,
+            r#"{{#patch name="missing-selector"}}x{{/patch}}"#,
+            r#"{{#patch after="A" after_line="A"}}x{{/patch}}"#,
+            r#"{{#patch before="B" before_line="B"}}x{{/patch}}"#,
+            r#"{{#patch insert_before="B"}}x{{/patch}}"#,
+            r#"{{#patch before_line="\tB"}}x{{/patch}}"#,
+            r#"{{#patch after_line="A\n"}}x{{/patch}}"#,
         ] {
             let error = diagnostic(
                 source_layout("home/a", source.as_bytes()).err().expect("invalid selector"),
@@ -733,7 +761,7 @@ mod tests {
     #[test]
     fn line_boundaries_refuse_missing_ambiguous_and_unterminated_markers() {
         let range = blocks(
-            "{{#patch \"range\" name=\"group\" after_line=\"START\" before_line=\"END\"}}\nx\n{{/patch}}",
+            "{{#patch name=\"group\" after_line=\"START\" before_line=\"END\"}}\nx\n{{/patch}}",
         );
         for target in
             ["START", "START\nx\n", "START\nSTART\nEND\n", "END\nSTART\nx\n", "START\nEND\nEND\n"]
@@ -742,9 +770,8 @@ mod tests {
             assert!(error.contains("E-PA1") && error.contains("group"), "{error}");
         }
         assert_eq!(apply(&range, b"START\nold\nEND").unwrap(), b"START\nx\nEND");
-        let duplicate = blocks(
-            "{{#patch \"range\" after_line=\"START\" before_line=\"END\"}}\nEND\n{{/patch}}",
-        );
+        let duplicate =
+            blocks("{{#patch after_line=\"START\" before_line=\"END\"}}\nEND\n{{/patch}}");
         assert!(apply(&duplicate, b"START\nold\nEND\n").is_err());
     }
 }

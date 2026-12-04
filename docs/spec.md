@@ -50,18 +50,37 @@ A non-UTF-8 source, or a UTF-8 source without `{{`, is copied byte for byte. For
 | `{{quote name}}` | Encode the scalar's text as a canonical double-quoted JSON/TOML string. |
 | `{{! comment }}` | Emit nothing. |
 
-Helper arguments are bare data keys or string, integer, and boolean literals. A key can refer to any supported scalar. A single backslash immediately before `{{` makes the opening braces literal. A run of two or more loses one backslash and leaves the tag active. Output introduced by a value or a helper is used as bytes. `quote` emits JSON string escaping, with DEL encoded as `\u007f`; it adds the surrounding quotes and performs no target-language parsing. Bare references, fixed text, `quote`, and `join` preserve a participating seal's privacy. Private arguments to `env` or `which` are refused before opening them or making the query. Scripts accept only whole public templates; any local seal, patch form, or shared sealed dependency is refused with `E-R1` before target publication, even if that seal is unfilled.
+Helper arguments are bare data keys or string, integer, and boolean literals. A key can refer to any supported scalar. A run of `2n+1` backslashes immediately before `{{` emits `n` backslashes and literal braces; `2n` emits `n` backslashes and leaves the tag active. Elsewhere backslashes are literal. Captured text is encoded with the inverse rule, including trailing backslashes before an active closing tag. Output introduced by a value or a helper is used as bytes. `quote` emits JSON string escaping, with DEL encoded as `\u007f`; it adds the surrounding quotes and performs no target-language parsing. Bare references, fixed text, `quote`, and `join` preserve a participating seal's privacy. Private arguments to `env` or `which` are refused before opening them or making the query. Scripts accept only ordinary whole public templates; any local seal, located or complete-document block, or shared sealed dependency is refused with `E-R1` before target publication, even if that seal is unfilled.
 
 <a id="patch"></a>
 
-## Text patches
+## Text fragments and complete documents
 
-A source with `patch` blocks patches one existing target. Outside the blocks only text and comments are allowed, and they contribute no output. A body is a text template or an exclusive local seal. An explicitly empty body clears its range; a nonempty template rendering empty produces `E-PA1`. Standalone block tag lines are removed, and the content newline preceding a standalone closing tag remains.
+`patch` captures a located value and supplies write intent. `record` captures a located value without replacing it in an existing target. Both use the same locator and body vocabulary. A body is literal text, a closed text template, or one exclusive local seal. An explicitly empty body is an empty value; a nonliteral template rendering empty produces `E-PA1` when evaluated for deployment.
 
-| Selector | Required arguments | Optional arguments |
-| --- | --- | --- |
-| `patch "line"` | `prefix` | Boundaries, `insert_before`, `name` |
-| `patch "range"` | At least one boundary | `name` |
+| Declaration | Meaning |
+| --- | --- |
+| `{{#patch prefix="x="}}value{{/patch}}` | Manage the suffix of one matching line. |
+| `{{#record prefix="x="}}value{{/record}}` | Collect that suffix without imposing it on an existing target. |
+| Either role with boundaries and no `prefix` | Select the interval between those boundaries. |
+| One argument-free root `{{#record}}…{{/record}}` | Keep a complete document; only its child patches change existing targets. |
+| One argument-free root `{{#patch}}…{{/patch}}` | Manage the complete document, retaining child declarations for capture and seal selection. |
+
+Without a complete root, only whitespace and comments may occur outside located declarations. Such a source requires an existing target. Complete roots must be the sole outer block, surrounded only by whitespace or comments. Their context is literal text and comments; dynamic expressions belong inside located children. Children are flat: a located fragment cannot contain another fragment. A seal may be its exclusive body. A root with `name` alone is invalid: located declarations need `prefix` or boundaries. Positional selector modes are unsupported.
+
+In a complete document a line child emits its prefix followed by its body. Keep indentation and the line ending in the surrounding context; do not duplicate the prefix there. A range child emits only its body. For example:
+
+```handlebars
+{{#record}}
+theme=dark
+{{#record prefix="zoom=" name="zoom"}}125{{/record}}
+{{#patch prefix="font="}}mono{{/patch}}
+{{/record}}
+```
+
+For an existing target, this source changes only `font=`. It does not restore a missing zoom line or impose the stored theme. For a missing target it emits the complete document, including all record bodies and current shared definitions. Plain whole-file text/templates and a whole-file seal remain whole-file declarations without a wrapper.
+
+A block or comment starting after only spaces/tabs on its source line consumes one immediately following LF or CRLF as metadata. It never removes preceding indentation or a newline before its closing tag. Inline tag endings consume no newline. Source bodies and literal context otherwise retain their exact whitespace and endings.
 
 | Boundary | Matching and position |
 | --- | --- |
@@ -70,21 +89,27 @@ A source with `patch` blocks patches one existing target. Outside the blocks onl
 | `after_line` | Unindented line prefix; start after that complete line, including its ending. |
 | `before_line` | Unindented line prefix; stop at that line's beginning, before its indentation. |
 
-Boundary arguments are nonempty string literals. Give at most one boundary unit on each side. An omitted left or right boundary means the start or end of the file. Identical boundaries of the same unit are invalid. A name is case-sensitive, unique in the source, and consists of ASCII letters, digits, underscores, and hyphens. Unsupported modes and parameters produce `E-R1`; there are no mode aliases.
+`prefix`, boundaries, `insert_before` and `name` are nonempty string literals. Give at most one boundary unit per side. An omitted edge means the file's start or end; at least one edge is required without `prefix`. Identical boundaries of the same unit are invalid. Names are case-sensitive, unique across both roles, and use ASCII letters, digits, underscores and hyphens. Unknown arguments fail with `E-R1`.
 
-Resolve the left boundary uniquely in the complete input, then the right boundary uniquely in the remaining region. Exact text searches count overlapping occurrences. Line prefixes match after leading ASCII spaces and tabs, with LF separating physical lines and CRLF recognized as one ending. Bare CR is not a separator. A line prefix is nonempty, has no leading space or tab, and contains neither CR nor LF. `after_line` requires a terminated marker line; `before_line` may select an unterminated last line. Missing, ambiguous, or out-of-order locations produce `E-PA1`.
+Resolve the left boundary uniquely in the complete input, then the right uniquely in the remainder. Exact searches count overlapping occurrences. Line prefixes ignore leading ASCII spaces/tabs. LF separates physical lines; CRLF is one ending; bare CR is not a separator. A line prefix is nonempty, has no leading space/tab and contains no CR/LF. `after_line` requires a terminated marker; `before_line` may select an unterminated last line. Missing, ambiguous or out-of-order locations fail with `E-PA1`.
 
-- `range` replaces the bytes between the boundaries, retaining their markers. It may combine text and line boundaries and may select an empty interval. Its body is literal output: no automatic indentation, line-ending conversion, punctuation, or structural parsing occurs.
-- `line` requires its boundary range to contain complete physical lines. The entire file is used when no boundaries are given. Match `prefix` after leading spaces and tabs; a unique match retains indentation, prefix and line ending, replacing the entire suffix. Multiple matches fail. A prefix occurring inside another line prevents insertion.
-- With a missing line, `insert_before` can insert before exactly one anchor line in scope. The anchor is an unindented line prefix, and neither it nor `prefix` may start with the other. The new line uses the anchor's indentation and ending. With an unterminated anchor, use the first ending in the file, or LF if none exists. Multiple missing lines at the same anchor are inserted in source order.
+- Without `prefix`, the selected interval retains its boundary markers and may be empty. No indentation, line-ending conversion, punctuation or target-language parsing is added.
+- With `prefix`, the boundary range must contain complete physical lines. One matching line retains indentation, prefix and ending; its suffix is the value. Multiple matches fail. No boundaries means the whole file is searched.
+- Only patch permits `insert_before`: a missing line is inserted before one unique anchor in scope, inheriting its indentation and ending. An unterminated anchor uses the file's first ending, or LF. Neither prefix may start with the other. A prefix found inside another line prevents insertion. Several missing lines at one anchor follow source order. Record never inserts.
 
-A line body cannot contain CR or LF. A nonempty range body before `before_line` must end with LF to preserve that marker's line start. An empty body there is permitted only when the left edge is already a line start: file start, a valid `after_line`, or `after` text ending in LF. Invalid body shape produces `E-R1` before publication. Retained marker prefixes and necessary after-line endings cannot be overwritten by another edit; mutable suffixes on marker lines are not frozen.
+A line body cannot contain CR/LF. A nonempty interval body before `before_line` must end with LF. Empty is permitted there only when the left edge is a line start: file start, `after_line`, or exact `after` ending with LF. Invalid body shape fails with `E-R1`. Existing empty suffixes retain overwrite protection. Empty intervals may be collected as empty; missing lines cannot. Multiple empty interval owners at one position fail.
 
-An existing line with an empty suffix is an existing value and remains subject to overwrite protection. An empty range has no existing bytes to replace and can be collected as empty bytes. A missing line can be inserted by apply but cannot be collected as an empty value by absorb. Multiple empty range owners at the same position are refused.
+Edits locate against one original snapshot. They must be disjoint, retain locator markers, and locate successfully without another byte change on the candidate. Complete-document restoration additionally requires each selector to locate exactly the value emitted by its own child. Convergence alone does not establish this correspondence. Missing fragment-only targets, invalid locations, overlapping edits and nonconvergent candidates fail with `E-PA1`. Failure on an existing target never falls back to whole-file replacement. Publication still requires the original target digest to match.
 
-Find every edit on the same original bytes. Edits must be disjoint and preserve all retained locator ranges. Resolve the complete set again on changed output; it must succeed without another byte change. A missing target, absent or ambiguous locator, invalid search range, intersecting edit, or nonconvergent output produces `E-PA1`. Publication requires the original target digest to still match.
+Deployment records identify selector meaning: prefix, boundary units/text and omitted edges. Names, role, source order, wrapper, quote style, insertion fallback and observed offsets are not identity. Whole-file ownership has its own record. Adding a complete record wrapper grants no whole-file baseline or overwrite permission. Applying active patches preserves earlier passive record fingerprints; it does not confirm newly observed record values. A record-only existing target schedules no publication or permission repair. A root patch instead protects and confirms the whole document.
 
-Deployment records identify the selector's meaning: prefix, boundary units, boundary text and omitted edges. Names, source ordering, template quote style, insertion fallback and observed offsets are not identity. Existing unchanged text selectors retain their record identities. New line-boundary selectors do not inherit text-boundary baselines even when they happen to select the same bytes. Equal target and desired bytes can be confirmed by normal apply; differing bytes without a baseline remain protected.
+### Complete capture
+
+`absorb --whole FILE` requires one exact admitted source and an existing target; it conflicts with `--seal` and `--rekey`. For fragment-only sources it captures each declared value, preserves the declarations and their references, and places the remaining target text in an argument-free root record. Existing whole-file sources remain whole-file sources. An existing complete root keeps its role.
+
+Subsequent ordinary absorb of a complete document refreshes both its literal context and its child values. Capture encodes literal braces rather than evaluating target text. All child locations and inverses must succeed before any source publication; all private children must be filled first. Unfilled local/shared secrets fail with `E-E1`, and unusable locations or noninvertible values fail with `E-PA1`/`E-AB1`. There is no plaintext fallback. Non-UTF-8 context cannot be stored as text; use a whole-file seal or encrypt the non-text region first.
+
+Complete recording is a current restoration source, not a historical merge base. Shared references restore their current definition. Apply does not refresh the saved context; absorb does. Existing partial targets receive only active patches, while missing complete targets use the full saved document. `--overwrite` chooses the source within that same write scope and never widens a record to whole-file ownership.
 
 <a id="seals"></a>
 
@@ -92,15 +117,15 @@ Deployment records identify the selector's meaning: prefix, boundary units, boun
 
 ### Representation and access
 
-A local `seal` block takes no arguments and holds canonical single-line Base64 of binary age ciphertext. It occupies the entire source file or an exclusive patch body. Invalid local syntax or Base64 produces `E-R1`. Shared seals use the data representation above. An empty ciphertext body is unfilled, not an encryption of empty plaintext. Deployment needing either unfilled form fails with `E-E1`. Nonempty ciphertext may legitimately decrypt to empty bytes.
+A local `seal` block takes no arguments and holds canonical single-line Base64 of binary age ciphertext. It occupies the entire source file or an exclusive patch/record body. Invalid local syntax or Base64 produces `E-R1`. Shared seals use the data representation above. An empty ciphertext body is unfilled, not an encryption of empty plaintext. Deployment needing either unfilled form fails with `E-E1`. Nonempty ciphertext may legitimately decrypt to empty bytes.
 
-A local seal or any participating shared seal makes the entire target private. Its content, digest and byte length are omitted from previews and Debug output. Patch locators and definition addresses remain public. An actual apply publication containing private content changes the summary's `bytes` value from an integer to `redacted`; counts remain numeric. A batch with no private publication retains a numeric byte total.
+A local seal or any shared sealed dependency, including a passive record, makes the entire target private. Its content, digest and byte length are omitted from previews and Debug output. Patch locators and definition addresses remain public. An actual apply publication containing private content changes the summary's `bytes` value from an integer to `redacted`; counts remain numeric. A batch with no private publication retains a numeric byte total.
 
 New ciphertext uses the nonempty list of valid age X25519 public keys in `recipients`, with duplicates collapsed. Missing recipients prevent new ciphertext. Opening existing ciphertext only needs a matching local identity. Resolve the identity by `AGE_IDENTITY_FILE`, then `identity_file`, then `~/.config/age/keys.txt`. A configured path is absolute or begins with `~/` followed by normal path components. `AGE_PASSPHRASE` supplies the passphrase for an existing passphrase-protected identity. Missing or unusable identity, missing or wrong passphrase, nonmatching identity, unfilled seal, and damaged ciphertext have distinct `E-E1` reasons. Private identities stay outside the repository and reserved destinations; public recipients may be committed.
 
 `init --key` resolves the same identity location and creates a missing identity privately without replacement. An existing unusable file fails and is kept. If recipients are absent and the identity holds exactly one distinct key, it conditionally binds that public key in the configuration. Multiple distinct keys require explicit recipient policy. If recipients already exist, it reports local public keys and leaves policy unchanged. An identity created before configuration publication fails remains reusable. Changing the identity path or recipients does not migrate ciphertext or replace any private key.
 
-Private publication creates or replaces the whole target with owner read/write access: `0600` on POSIX, a protected owner-access DACL on local NTFS. Known unsupported private publication fails with `E-P1` before target publication. Equal bytes with insufficient protection schedule a replacement.
+Private publication creates or replaces the whole target with owner read/write access: `0600` on POSIX, a protected owner-access DACL on local NTFS. Known unsupported private publication fails with `E-P1` before target publication. Equal bytes with insufficient protection schedule a replacement when the source has write intent. A record-only existing target schedules none.
 
 ### Selecting and editing a definition
 
@@ -109,10 +134,10 @@ Private publication creates or replaces the whole target with owner read/write a
 | File | Selection |
 | --- | --- |
 | `tuckin.toml` | A data key selects its current effective definition. `@layer/key` selects an explicit layer. Omitting NAME selects the sole effective sealed definition; otherwise NAME is required. Explicit edit can create a missing default key or an explicitly named layer/key. A layer alone is not a writable definition. |
-| Patch source | `NAME` selects a unique patch name. Without a name the file must have one patch. A literal/local sealed body is edited there; a single-value binding forwards to its data definition. The patch name need not equal the data key. |
+| Located source or complete document | `NAME` selects a unique patch/record name. Without a name the file must have one located child. A literal/local sealed body is edited there; a single-value binding forwards to its data definition. The fragment name need not equal the data key. |
 | Whole-file source | Without a name, select its local seal or single-value binding. Generated multi-input text is not a writable definition. |
 
-A binding contains exactly one bare data reference or `quote` of one reference, optionally surrounded by fixed literal text and comments. It may occur in a whole source or a patch body. Capture removes fixed prefix/suffix bytes, then reverses the codec. Quoted capture accepts only the exact canonical spelling emitted by `quote`. Semantically equivalent alternate escapes are refused with `E-AB1`. Raw capture requires UTF-8. Repeated references, multiple inputs and helper computations such as `join`, `env` and `which` have no general inverse. Public non-string scalars retain forward rendering; ordinary absorb does not change their types.
+A binding contains exactly one bare data reference or `quote` of one reference, optionally surrounded by fixed literal text and comments. It may occur in a whole source or a patch/record body. Capture removes fixed prefix/suffix bytes, then reverses the codec. Quoted capture accepts only the exact canonical spelling emitted by `quote`. Semantically equivalent alternate escapes are refused with `E-AB1`. Raw capture requires UTF-8. Repeated references, multiple inputs and helper computations such as `join`, `env` and `which` have no general inverse. Public non-string scalars retain forward rendering; ordinary absorb does not change their types.
 
 | Operation | Input and effect |
 | --- | --- |
@@ -146,13 +171,13 @@ The first stage's completed and uncompleted files remain readable by the old ide
 
 `absorb --rekey` instead takes current target values as recovery input. No paths means all active deployment entries, not the complete ciphertext inventory. Selected reversible consumers of one shared definition must supply identical decoded values. A missing shared consumer is tolerable only if another selected reversible consumer supplies that definition; a missing required local sealed target fails. Private generated text without an inverse fails. Absent usable plaintext or a matching identity cannot be repaired by creating a new key. Recovery does not claim to cover inactive layers or archives without target copies.
 
-Explicit seal receipts use `sealed` or `unchanged`, the actual source path and the selected patch name or data address. Rotation receipts use `rekeyed` paths, bounded to six samples on a terminal; a global rotation or a result writing other than one source file adds `definitions`, and skipped placeholders add `unfilled`. A target recovery reports written source files and shared addresses; recovery adds a `files` count when the number of selectors is not one or no source was written. Failed publication reports actual completed file count and the stopping path, never prepared-but-unpublished definitions.
+Explicit seal receipts use `sealed` or `unchanged`, the actual source path and the selected fragment name or data address. Rotation receipts use `rekeyed` paths, bounded to six samples on a terminal; a global rotation or a result writing other than one source file adds `definitions`, and skipped placeholders add `unfilled`. A target recovery reports written source files and shared addresses; recovery adds a `files` count when the number of selectors is not one or no source was written. Failed publication reports actual completed file count and the stopping path, never prepared-but-unpublished definitions.
 
 <a id="deployment"></a>
 
 ## Planning and publication
 
-`status`, `diff`, and `apply` share a plan. An existing byte range may be replaced if its contents match the last confirmed bytes or the user selects that exact source with `--overwrite`. A record is valid only under the current local key. A missing, unreadable, or unauthenticated record grants no overwrite permission. A whole-file source can create a missing target. A patch may insert a missing line when its locator admits insertion, or fill an empty interval between matched boundaries. Patch ranges are compared independently, so edits outside those ranges do not block deployment. Identical private plaintext may still need an owner-only access repair.
+`status`, `diff`, and `apply` share a plan. An existing byte range may be replaced if its contents match the last confirmed bytes or the user selects that exact source with `--overwrite`. A record is valid only under the current local key. A missing, unreadable, or unauthenticated record grants no overwrite permission. A whole-file source or complete record can create a missing target. A patch may insert a missing line when its locator admits insertion, or fill an empty interval between matched boundaries. Patch ranges are compared independently, so edits outside those ranges do not block deployment. Identical private plaintext with write intent may still need an owner-only access repair.
 
 A blocked plan writes zero targets and starts no scripts. Publication checks for a free position for creation and the observed full-file digest for replacement. This also applies to `--overwrite`. The digest check and replacing rename are distinct operations. A failure after publication starts retains and reports the completed writes. Only declared destinations enter the plan.
 
@@ -164,7 +189,7 @@ Local records contain keyed fingerprints scoped to the repository, resolved dest
 
 ### Collecting shared changes
 
-Ordinary `absorb` writes back literal whole files and representable local patch bodies. Filled local seals retain ciphertext when their plaintext is equal. Missing targets and unfilled seals are skipped, not interpreted as deletion. A missing target that leaves filled local ciphertext in place reports `unresealed`.
+Ordinary `absorb` writes back literal whole files, representable patch/record bodies, and complete context. Filled local seals retain ciphertext when their plaintext is equal. Missing targets and unfilled seals in sources without a complete root are skipped, not interpreted as deletion; complete recording requires filled private slots. A missing target that leaves filled local ciphertext in place reports `unresealed`.
 
 For a shared single-value binding, let S be the current definition rendered through that binding, T the observed target range, and B the authenticated fingerprint last confirmed for that target and locator. No previous plaintext is persisted.
 
@@ -217,7 +242,8 @@ A file named with the `gate-` prefix can reuse a successful run at the same repo
 | `apply [--no-scripts] [--overwrite] [--list \| --patch] [PATH…]` | Publish files, then run enabled scripts. `--overwrite` requires exact file paths. Terminal output samples up to six completed publications. Redirected default output keeps `created`, `overwritten`, `unchanged`, and `bytes` (integer, or `redacted` after private publication). `--list` emits `create`, `overwrite`, or `repair` and the source path for each completed publication. `--patch` shows the bounded applied change for one exact file. On failure, any completed publications are reported on stderr. |
 | `add [--encrypt] PATH…` | Adopt existing targets into new sources. |
 | `edit [PATH…]` | Parse `EDITOR` into a program and arguments, append the file path directly, and do not evaluate the variable as a shell command. Windows uses native command-line quoting; POSIX uses shell-style lexical splitting. An existing complete executable path retains its literal meaning, including spaces. Ordinary editing defaults to `tuckin.toml`; `--rekey` alone without paths covers the full ciphertext inventory. See explicit seal operations above. |
-| `absorb [PATH…]` | Collect target changes into sources. Explicit seal modes are defined above. |
+| `absorb [PATH…]` | Collect target changes into sources, including both roles and complete context. Explicit seal modes are defined above. |
+| `absorb --whole FILE` | Record complete target context while preserving existing write scope; one exact file, incompatible with seal modes. |
 
 With no paths, `status`, `diff`, `apply`, and `absorb` select the entire admitted repository. Results go to stdout and diagnostics go to stderr. Success returns 0. A successful `diff` with differences, including blocked ones, returns 1. Usage and operation failures return 2. A coded diagnostic carries a subject and the fields `missing`, `current`, `why`, and `fix`. Some usage or I/O failures have an uncoded message.
 

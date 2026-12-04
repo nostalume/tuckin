@@ -237,12 +237,28 @@ pub fn add(root: &Path, selectors: &[String], encrypt: bool) -> Result<String, E
 /// seal: filling it requires an explicit seal write. A patch collects
 /// only its owned interval or line suffix, leaving the source's declaration intact.
 pub fn absorb(root: &Path, selectors: &[String]) -> Result<String, Error> {
-    absorb_with(root, selectors, false)
+    absorb_with(root, selectors, false, false)
 }
 
-fn absorb_with(root: &Path, selectors: &[String], rekey: bool) -> Result<String, Error> {
+pub fn absorb_whole(root: &Path, path: &str) -> Result<String, Error> {
+    absorb_with(root, &[path.to_owned()], false, true)
+}
+
+fn absorb_with(
+    root: &Path,
+    selectors: &[String],
+    rekey: bool,
+    whole: bool,
+) -> Result<String, Error> {
     let (repo, vault, identity) = Repo::scan_for(root)?;
-    let entries = repo.select_entries(selectors)?;
+    let entries = if whole {
+        if selectors.len() != 1 {
+            return Err(Error::bare("--whole requires one exact repository file"));
+        }
+        repo.exact_entries(selectors)?
+    } else {
+        repo.select_entries(selectors)?
+    };
     let positions = repo.placements([], &identity)?;
     let mut edit = State::edit(root)?;
     let renderer = repo.renderer(&vault)?;
@@ -263,6 +279,7 @@ fn absorb_with(root: &Path, selectors: &[String], rekey: bool) -> Result<String,
             edit.observe(),
             &mut unresealed,
             &mut collection,
+            whole,
         )? {
             pending.push(write);
         }
@@ -360,6 +377,7 @@ fn collected<'a>(
     state: &State,
     unresealed: &mut String,
     collection: &mut Collection<'_>,
+    whole: bool,
 ) -> Result<Option<Collected<'a>>, Error> {
     let renderer = collection.renderer;
     let vault = &renderer.vault;
@@ -367,18 +385,36 @@ fn collected<'a>(
     let rekey = collection.rekey;
     let source = read_source(root, &entry.spell)?;
     let layout = content::source_layout(&entry.spell, &source)?;
-    if !rekey && matches!(&layout, SourceLayout::Sealed(site, _) if site.body.is_empty()) {
+    if let SourceLayout::Sealed(site, _) = &layout
+        && !rekey
+        && site.body.is_empty()
+    {
+        if whole {
+            return Err(content::unfilled_seal(&entry.spell, site.seal, None).into());
+        }
         return Ok(None);
     }
-    if !rekey
-        && matches!(&layout, SourceLayout::Template(Some(binding)) if unfilled_binding(renderer, binding))
+    if let SourceLayout::Template { binding: Some(binding), .. } = &layout
+        && !rekey
+        && unfilled_binding(renderer, binding)
     {
+        if whole {
+            renderer.value(&entry.spell, &binding.key)?;
+        }
         return Ok(None);
     }
     let Some(mut file) = open_regular(position, &entry.spell, "target file")? else {
+        if whole {
+            return Err(content::collection_error(
+                &entry.spell,
+                "an existing target for complete recording",
+            ));
+        }
         if rekey {
             let local = matches!(&layout, SourceLayout::Sealed(..))
-                || matches!(&layout, SourceLayout::Patch(blocks) if blocks.iter().any(|b| b.block.seal.is_some()));
+                || layout
+                    .blocks()
+                    .is_some_and(|blocks| blocks.iter().any(|b| b.block.seal.is_some()));
             if local {
                 return Err(content::collection_error(&entry.spell, "an existing recovery target"));
             }
@@ -391,7 +427,8 @@ fn collected<'a>(
         }
         let filled = match &layout {
             SourceLayout::Sealed(site, _) => !site.body.is_empty(),
-            SourceLayout::Patch(blocks) => blocks
+            SourceLayout::Fragments(blocks)
+            | SourceLayout::Document(content::Document { blocks, .. }) => blocks
                 .iter()
                 .any(|patch| patch.block.seal.is_some() && !patch.block.body.is_empty()),
             _ => false,
@@ -431,13 +468,48 @@ fn collected<'a>(
                 None => None,
             }
         }
-        SourceLayout::Patch(blocks) => {
+        SourceLayout::Fragments(blocks) => {
             let (bytes, captured) =
-                collect_patch(&entry.spell, &source, &blocks, &target, &file, collection)?;
+                collect_fragments(&entry.spell, &source, &blocks, &target, &file, collection)?;
             record = captured;
-            Some(bytes)
+            if whole {
+                require_filled(&entry.spell, &blocks, renderer)?;
+                let next = content::source_layout(&entry.spell, &bytes)?;
+                Some(content::record_source(
+                    &entry.spell,
+                    &bytes,
+                    next.blocks().expect("fragments retained"),
+                    &target,
+                    false,
+                )?)
+            } else {
+                Some(bytes)
+            }
         }
-        SourceLayout::Template(binding) => {
+        SourceLayout::Document(document) => {
+            require_filled(&entry.spell, &document.blocks, renderer)?;
+            let (bytes, captured) = collect_fragments(
+                &entry.spell,
+                &source,
+                &document.blocks,
+                &target,
+                &file,
+                collection,
+            )?;
+            record = captured;
+            if document.whole {
+                agreed(&mut record, &file, None, &target);
+            }
+            let next = content::source_layout(&entry.spell, &bytes)?;
+            Some(content::record_source(
+                &entry.spell,
+                &bytes,
+                next.blocks().expect("fragments retained"),
+                &target,
+                document.whole,
+            )?)
+        }
+        SourceLayout::Template { binding, template } => {
             let generated = binding.is_none();
             if let Some(binding) = binding {
                 if !rekey || private_binding(renderer, &binding) {
@@ -449,7 +521,7 @@ fn collected<'a>(
                     return Err(template_hole(&entry.spell));
                 }
             } else if file.matches(&state::slot(None), &target) != Some(true)
-                && rendered_whole(renderer.render(&entry.spell, &source)?)? != target
+                && renderer.render_template(&entry.spell, &template)?.bytes != target
             {
                 return Err(template_hole(&entry.spell));
             }
@@ -466,7 +538,25 @@ fn collected<'a>(
     Ok(Some(Collected { position, write, record }))
 }
 
-fn collect_patch(
+fn require_filled(
+    spell: &str,
+    blocks: &[SourceBlock],
+    renderer: &content::Renderer,
+) -> Result<(), Error> {
+    for slot in blocks {
+        if slot.block.seal.is_some() && slot.block.body.is_empty() {
+            return Err(
+                content::unfilled_seal(spell, slot.block.seal.unwrap(), Some(&slot.block)).into()
+            );
+        }
+        if let Some(binding) = slot.capture.binding().filter(|b| unfilled_binding(renderer, b)) {
+            renderer.value(spell, &binding.key)?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_fragments(
     spell: &str,
     source: &[u8],
     blocks: &[SourceBlock],
@@ -511,7 +601,16 @@ fn collect_patch(
             output.extend_from_slice(&source[span.clone()]);
         } else if !matches!(patch.capture, content::Capture::Local) {
             if file.matches(&state::slot(Some(&block.selector)), value) != Some(true)
-                && rendered_whole(renderer.render(spell, &source[span.clone()])?)? != value
+                && renderer
+                    .render_template(
+                        spell,
+                        patch
+                            .template
+                            .as_ref()
+                            .expect("a generated fragment has an admitted template"),
+                    )?
+                    .bytes
+                    != value
             {
                 return Err(content::collection_error(spell, "an invertible body"));
             }
@@ -528,7 +627,8 @@ fn collect_patch(
         } else if rekey || block.body == value {
             output.extend_from_slice(&source[span.clone()]);
         } else {
-            let encoded = content::escape(spell, value).map_err(|_| body_encoding(spell))?;
+            let encoded =
+                patch.encode_body(spell, source, value).map_err(|_| body_encoding(spell))?;
             output.extend_from_slice(&encoded);
         }
         cursor = span.end;
@@ -537,13 +637,13 @@ fn collect_patch(
     if output == source {
         return Ok((output, record));
     }
-    let Ok(SourceLayout::Patch(readback)) = content::source_layout(spell, &output) else {
-        return Err(body_encoding(spell));
-    };
+    let next = content::source_layout(spell, &output).map_err(|_| body_encoding(spell))?;
+    let readback = next.blocks().ok_or_else(|| body_encoding(spell))?;
     if readback.len() != blocks.len()
         || readback.iter().zip(blocks).zip(ranges).any(|((new, old), range)| {
             (matches!(old.capture, content::Capture::Local)
                 && !matches!(new.capture, content::Capture::Local))
+                || new.block.role != old.block.role
                 || new.block.name != old.block.name
                 || new.block.selector != old.block.selector
                 || new.block.seal != old.block.seal
@@ -555,14 +655,6 @@ fn collect_patch(
         return Err(body_encoding(spell));
     }
     Ok((output, record))
-}
-
-fn rendered_whole(rendered: content::Rendered) -> Result<Vec<u8>, Error> {
-    match rendered {
-        content::Rendered::Whole(bytes) => Ok(bytes),
-        content::Rendered::Private(inner) => rendered_whole(*inner),
-        _ => Err(Error::bare("expected a whole text body")),
-    }
 }
 
 fn collect_binding(

@@ -2,18 +2,17 @@
 //!
 //! `~` and a repeated hash key are consumed by the parser before an AST exists — `~` leaves only
 //! trimmed raw strings behind, and a repeated key collapses into one map entry — so they are
-//! refused by a bounded scan over the source bytes. The scan reads tags as the grammar does: a
-//! `{{` preceded by exactly one backslash is text, and comment bodies and quoted strings are
-//! skipped. `edit` walks the same tags over its wire file, where escaping doubles each backslash
-//! and the rule is parity; that is why the walk takes the rule as a parameter.
+//! refused by a bounded scan over the source bytes. Odd backslash parity quotes `{{`;
+//! even parity leaves it active. Comments and quoted arguments are opaque to the walk.
+//! Admission and private editor wire files use this same rule.
 
 use std::collections::HashSet;
 
 use crate::content::forbidden;
 use crate::diag::Error;
 
-/// One tag as the grammar reads it. Two callers read tags: the rules below, which need the
-/// source as written, and `edit`, which slices a wire file where every backslash is doubled.
+/// One active tag shared by source admission and private editor slicing.
+#[derive(Clone)]
 pub(crate) struct Tag {
     /// Index of the opening `{`.
     pub open: usize,
@@ -29,30 +28,9 @@ impl Tag {
     }
 }
 
-/// How many backslashes before a `{{` make it text rather than a tag.
-///
-/// The grammar escapes with exactly one; a run of two or more is literal backslashes followed by
-/// a real tag. The wire format `edit` writes doubles every backslash and prefixes every literal
-/// `{{` with one, so there the rule is parity: an odd run belongs to the body, an even one leaves
-/// a real tag.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Escapes {
-    Grammar,
-    Wire,
-}
-
-impl Escapes {
-    fn hides(self, run: usize) -> bool {
-        match self {
-            Escapes::Grammar => run == 1,
-            Escapes::Wire => run % 2 == 1,
-        }
-    }
-}
-
 /// Every tag in source order, with comment bodies skipped. An unterminated tag ends the walk,
 /// which is the same "no further tag can be read" answer the rules need.
-pub(crate) fn tags(source: &[u8], escapes: Escapes) -> Vec<Tag> {
+pub(crate) fn tags(source: &[u8]) -> Vec<Tag> {
     let mut found = Vec::new();
     let mut index = 0;
     while index + 1 < source.len() {
@@ -60,12 +38,14 @@ pub(crate) fn tags(source: &[u8], escapes: Escapes) -> Vec<Tag> {
             index += 1;
             continue;
         }
-        if escapes.hides(backslashes_before(source, index)) {
+        if backslashes_before(source, index) % 2 == 1 {
             index += 2;
             continue;
         }
         if source.get(index + 2) == Some(&b'!') {
-            index = skip_comment(source, index);
+            let end = skip_comment(source, index);
+            found.push(Tag { open: index, close: end.saturating_sub(2), tilde: None });
+            index = end;
             continue;
         }
         let Some((close, tilde)) = scan_tag(source, index) else {
@@ -82,14 +62,14 @@ pub(crate) fn tags(source: &[u8], escapes: Escapes) -> Vec<Tag> {
 /// The scan reads tags as the grammar does — a `{{` preceded by exactly one backslash is text —
 /// and skips comment bodies and quoted strings, so a `~` or a key inside either is not a hit.
 pub(crate) fn check(spell: &str, source: &[u8]) -> Result<(), Error> {
-    for tag in tags(source, Escapes::Grammar) {
+    for tag in tags(source) {
         if let Some(tilde) = tag.tilde {
             let at = line_column(source, tilde);
             return Err(forbidden(
                 spell,
                 at,
                 "a tag without `~`",
-                "`~` is a second byte-moving knob; standalone trimming already defines the bytes",
+                "`~` is a second byte-moving knob; metadata line endings already define the bytes",
                 "remove `~`, and put the tag on its own line if whitespace must move",
             ));
         }
@@ -174,7 +154,7 @@ fn patch_keys(inner: &[u8]) -> Option<Vec<String>> {
     while inner.get(cursor).is_some_and(|&byte| is_name(byte)) {
         cursor += 1;
     }
-    if &inner[start..cursor] != b"patch" {
+    if !matches!(&inner[start..cursor], b"patch" | b"record") {
         return None;
     }
     let mut keys = Vec::new();

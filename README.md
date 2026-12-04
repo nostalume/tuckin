@@ -1,10 +1,12 @@
 # tuckin
 
+This tutorial describes Tuckin 0.3.0.
+
 [简体中文](README.zh-CN.md)
 
 Keep one dotfiles repository for all your machines. Tuckin can deploy a file you own, change a few lines in a file an application maintains, and keep secrets encrypted in the repository.
 
-This guide describes Tuckin 0.2.0. For another installed version, use its tagged README.
+For an installed release, use its tagged README.
 
 [Install](#install) · [Your first file](#first) · [Paths](#repository) · [Tags](#templates) · [Patches](#patch) · [Secrets](#seals) · [Scripts](#scripts) · [Workflows](docs/operations.md)
 
@@ -12,7 +14,7 @@ This guide describes Tuckin 0.2.0. For another installed version, use its tagged
 
 ## Install
 
-Release archives cover Windows x64, Linux x64, and Apple Silicon macOS. [Download v0.2.0](https://github.com/nostalume/tuckin/releases/tag/v0.2.0) · [Build from source](#build)
+Release archives cover Windows x64, Linux x64, and Apple Silicon macOS. [Download v0.3.0](https://github.com/nostalume/tuckin/releases/tag/v0.3.0) · [Build from source](#build)
 
 **Scoop on Windows**
 
@@ -43,16 +45,16 @@ nix --extra-experimental-features 'nix-command flakes' profile add 'github:nosta
 
 **Install script**
 
-Run the command for your platform from the directory containing the script. Each script verifies the release archive and installs into `~/.local/bin` by default. [Released PowerShell script](https://github.com/nostalume/tuckin/releases/download/v0.2.0/install.ps1) · [Released shell script](https://github.com/nostalume/tuckin/releases/download/v0.2.0/install.sh)
+Run the command for your platform from the directory containing the script. Each script verifies the release archive and installs into `~/.local/bin` by default. [Released PowerShell script](https://github.com/nostalume/tuckin/releases/download/v0.3.0/install.ps1) · [Released shell script](https://github.com/nostalume/tuckin/releases/download/v0.3.0/install.sh)
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 v0.2.0
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 v0.3.0
 ```
 
 The PowerShell script adds the default directory to your user PATH. Reopen your terminal and run `tuckin --version`. To check the installed executable directly, run `& "$HOME\.local\bin\tuckin.exe" --version`.
 
 ```sh
-sh install.sh v0.2.0
+sh install.sh v0.3.0
 export PATH="$HOME/.local/bin:$PATH"
 tuckin --version
 ```
@@ -125,10 +127,22 @@ Run `tuckin status` on the server. Zed drops out of its plan. A Linux workstatio
 Imagine an app owns the zoom value from the first exercise and you only want to control the theme. Replace the repository copy of `home/.tuckin-demo` with this single line. Keep the existing target from the exercise.
 
 ```handlebars
-{{#patch "line" prefix="theme="}}dark{{/patch}}
+{{#patch prefix="theme="}}dark{{/patch}}
 ```
 
 Run `tuckin diff --patch home/.tuckin-demo`. Switching from whole-file ownership to a patch introduces a new managed range. Confirm this first update with `tuckin apply --no-scripts --overwrite home/.tuckin-demo`. You'll see `theme=dark` in the target beside the original `zoom=125`. The app can update zoom after that, and a future apply still owns only the theme's value. If a target already has a stable `zoom=` line but might lack a theme line, add `insert_before="zoom="` to the header. For a group of lines, use a [range patch between two markers](docs/spec.md#patch).
+
+## Save the whole file while managing a few settings
+
+If the application changes other settings, you may still want a complete copy for a new machine. Keep the patch above, then run:
+
+```text
+tuckin absorb --whole home/.tuckin-demo
+```
+
+Tuckin saves the target around your declarations inside `{{#record}}…{{/record}}`. Existing targets still receive only the theme patch. A missing target is restored from the complete copy. Later `tuckin absorb home/.tuckin-demo` refreshes both the saved context and declared values. Apply leaves the saved copy alone.
+
+Use a located `record` instead of `patch` for a value you want to collect without imposing it on the running application. Both can use shared references or local seals. Fill every sensitive slot before complete capture; undeclared text is stored as ordinary text. See [complete recording](docs/operations.md#complete) for the workflow.
 
 <a id="seals"></a>
 
@@ -161,7 +175,7 @@ webdav_password = { seal = "" }
 Create a test target at `~/.tuckin-demo-client.toml` containing `theme = "light"`. In the repository, create `home/.tuckin-demo-client.toml` with this patch. It inserts the password above the theme if it is missing, and updates it on later runs.
 
 ```handlebars
-{{#patch "line" name="auth" prefix="password =" insert_before="theme ="}} {{quote webdav_password}}{{/patch}}
+{{#patch name="auth" prefix="password =" insert_before="theme ="}} {{quote webdav_password}}{{/patch}}
 ```
 
 Create another source, `home/.tuckin-demo-password`, containing just this reference:

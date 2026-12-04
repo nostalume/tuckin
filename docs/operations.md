@@ -2,7 +2,7 @@
 
 [简体中文](operations.zh-CN.md) · [First steps](../README.md) · [Behavior specification](spec.md)
 
-This guide describes Tuckin 0.2.0. Run commands from your dotfiles repository. Paths in commands name repository sources: `home/.config/demo/client.toml` usually deploys to `~/.config/demo/client.toml`. Platform mappings can change the destination without changing the command.
+This guide describes Tuckin 0.3.0. Run commands from your dotfiles repository. Paths in commands name repository sources: `home/.config/demo/client.toml` usually deploys to `~/.config/demo/client.toml`. Platform mappings can change the destination without changing the command.
 
 The repository holds what you want to keep. `apply` writes it to this machine; `absorb` brings this machine's changes back. Editing a source or collecting a value does not deploy it. The examples use demo files and fake values.
 
@@ -16,7 +16,7 @@ Choose how much of the file you want to own:
 | Keep a whole private file | `tuckin add --encrypt home/.config/demo/private.txt` creates an encrypted source. |
 | Keep a few settings in an application-maintained file | Write a patch source for those settings. Other contents stay with the application. |
 
-`add` needs a target that exists and a source that does not. Once the source exists, use `absorb` to collect later changes. Patch sources also need an existing target with the required markers; they do not create a missing application configuration.
+`add` needs a target that exists and a source that does not. Once the source exists, use `absorb` to collect later changes. Fragment-only sources need an existing target with the required markers. A complete record can restore a missing configuration.
 
 Before creating ciphertext, configure recipients. For a new repository with no old secrets, `tuckin init --key` creates or reuses a private identity and sets up its public recipient when none is configured. When restoring an encrypted repository, restore its existing identity instead. A new key cannot open old ciphertext. Keep the identity and its backup outside Git; see [identity setup](spec.md#seals).
 
@@ -58,7 +58,7 @@ Repeat the selected apply after deployment: it should report no further writes. 
 A line patch updates the text after a prefix. Add an insertion anchor if the line may not exist:
 
 ```handlebars
-{{#patch "line" prefix='"font_size":' insert_before='"theme":'}} 15,{{/patch}}
+{{#patch prefix='"font_size":' insert_before='"theme":'}} 15,{{/patch}}
 ```
 
 This inserts a missing font-size line before the unique theme line, then updates it on later runs. Several patches can use that same anchor; missing lines are inserted in source order. Indentation and the line ending come from the anchor, so do not write them in either prefix.
@@ -68,7 +68,7 @@ Here the target is a JSON object with another member after the inserted line. Yo
 For repeated prefixes, add a scope. Use line boundaries to limit the search without spelling indentation or line endings:
 
 ```handlebars
-{{#patch "line" prefix="enabled =" after_line="[terminal]" before_line="[editor]"}} true{{/patch}}
+{{#patch prefix="enabled =" after_line="[terminal]" before_line="[editor]"}} true{{/patch}}
 ```
 
 This changes the terminal setting without changing an editor setting with the same prefix. Line boundaries ignore leading spaces and tabs and handle LF or CRLF. Missing or ambiguous markers stop the operation; `--overwrite` does not fix them. Use `after` and `before` when you need exact text positions, including inside a line. The [patch specification](spec.md#patch) defines the exact matching rules.
@@ -76,7 +76,7 @@ This changes the terminal setting without changing an editor setting with the sa
 Use a multiline `range` body only when you want to own the whole interval, including any fields later added there. Keep line patches when neighboring fields should remain application-owned.
 
 ```handlebars
-{{#patch "range" after_line="[managed]" before_line="[local]"}}
+{{#patch after_line="[managed]" before_line="[local]"}}
 theme = "dark"
 zoom = 125
 {{/patch}}
@@ -85,6 +85,35 @@ zoom = 125
 The marker lines stay; everything between them is replaced. Keep the body's final newline before a `before_line` marker. The body keeps the indentation and line endings you write.
 
 Changing a locator changes which range you manage. If the target already matches, normal apply can confirm the new range; otherwise compare and choose which copy to keep. Renaming a patch does not change its range or baseline.
+
+<a id="complete"></a>
+
+## Save complete context without owning every setting
+
+There are two independent choices: what to keep for restoration and what to change in an existing file. A complete record keeps the file; its patch children select the writes. You do not need to turn every setting into a patch.
+
+Start with a patch source for the settings you want to enforce. Declare any sensitive values as named local seals or shared bindings before saving the rest. Use `record` for a private value supplied by the application that should be collected but not enforced:
+
+```handlebars
+{{#record name="auth" prefix='"token":'}}{{#seal}}{{/seal}}{{/record}}
+{{#patch prefix='"theme":'}} "dark",{{/patch}}
+```
+
+This example needs an existing JSON file with both fields on their own lines. The local seal stores the entire token suffix, including its quotes and punctuation. To share only the decoded token instead, use a shared definition and a body such as ` {{quote api_token}},`.
+
+Fill the private slot from the trusted target, then save the complete file:
+
+```text
+tuckin absorb home/.config/demo/client.json --seal=auth
+tuckin absorb --whole home/.config/demo/client.json
+tuckin diff --patch home/.config/demo/client.json
+```
+
+The second command creates a complete record root and keeps the child declarations. It refuses missing or ambiguous locations and unfilled secrets before writing sources. Undeclared content is public literal context, so declare every secret you intend to protect first. Private previews omit contents. The first preview may report `repair` when the existing file needs owner-only access; `apply --no-scripts FILE` installs that protection.
+
+For existing targets, apply enforces only theme. Ordinary absorb collects both declared values and all remaining context. It preserves shared references and unchanged ciphertext. If the file is missing on another machine, apply restores the complete context and current definitions, then validates that every selector finds its own emitted value. Initialize an application file first only when the source remains fragment-only.
+
+A clean diff means there are no pending writes; it does not mean the saved record includes every application change. Use absorb to refresh it. To manage the entire document on every apply, use an argument-free root patch instead of root record. Whole-file local-edit protection still applies. Switching roots is an explicit change of write scope, not a merge policy.
 
 ## Use one private value in several files
 
@@ -98,7 +127,7 @@ api_token = { seal = "" }
 For a TOML client whose target already has a `token =` line, put this in `home/.config/demo/client.toml`:
 
 ```handlebars
-{{#patch "line" name="auth" prefix="token ="}} {{quote api_token}}{{/patch}}
+{{#patch name="auth" prefix="token ="}} {{quote api_token}}{{/patch}}
 ```
 
 In another source, `home/.config/demo/token.txt`, put:
@@ -146,7 +175,7 @@ For raw files, fixed text and line endings must match the source. Tuckin does no
 Use a whole-file seal for a private file, or a local seal for an independently managed text range. For example, if the target has these two unique comment markers:
 
 ```handlebars
-{{#patch "range" name="private" after_line="# private:start" before_line="# private:end"}}{{#seal}}{{/seal}}{{/patch}}
+{{#patch name="private" after_line="# private:start" before_line="# private:end"}}{{#seal}}{{/seal}}{{/patch}}
 ```
 
 Fill it with `tuckin absorb FILE --seal=private`, using that source's path for `FILE`. It captures the lines between the markers, including their endings; the marker lines stay. A local seal owns its entire body; a data definition is useful when the value needs references or a separate text encoding such as `quote`.
@@ -157,7 +186,7 @@ Shared data references stay as references in the editor. Use `edit FILE --seal=N
 
 ## Restore files or change keys
 
-Restore the repository and its identity separately. Initialize application files needed by patches before applying. Machine-specific authorization may need to be done again. Without Git, unpack a repository snapshot and run `tuckin status`; only `init --from` requires Git.
+Restore the repository and its identity separately. Initialize application files needed by fragment-only sources before applying. Machine-specific authorization may need to be done again. Without Git, unpack a repository snapshot and run `tuckin status`; only `init --from` requires Git.
 
 Changing `identity_file` selects a local private key. Changing `recipients` selects who can open newly written ciphertext. Neither rewrites existing seals.
 

@@ -29,7 +29,7 @@ flowchart TD
     Entry --> Source["Source form + admitted AST"]
     Data --> Renderer["Renderer + lazy Vault"]
     Source --> Renderer
-    Renderer --> Result["Bytes or patch bodies + privacy"]
+    Renderer --> Result["Bytes or deferred document + privacy"]
     Place --> Item["Item: verdict + candidate + publication condition"]
     Result --> Item
     Target["Opened target"] --> Item
@@ -45,7 +45,7 @@ flowchart TD
 
 [Repo](../src/scan.rs) owns the root, mapping table, admitted entries and machine inputs for a command. [Spelling and mapping](../src/spell.rs) keep repository names distinct from machine paths. Placement resolves existing destination parents and rejects aliases, parent-file conflicts and reserved positions across admitted entries. Content selection narrows evaluation, while placement still uses the complete admitted layout.
 
-[Content](../src/content.rs) admits a closed Handlebars AST and classifies whole text, local seals and text patches. Its [renderer](../src/content/render.rs) evaluates those admitted nodes directly. A `Product` carries bytes and privacy together. Concatenation, `quote` and `join` retain participating private input; `env` and `which` require public query arguments. Script admission also requires public dependencies before opening them. The output is never recursively rendered.
+[Content](../src/content.rs) admits a closed Handlebars AST and classifies whole text, local seals, located fragments and complete documents. Its [renderer](../src/content/render.rs) evaluates those admitted nodes directly. A `Product` carries bytes and privacy together. Concatenation, `quote` and `join` retain participating private input; `env` and `which` require public query arguments. Script admission also requires public dependencies before opening them. The output is never recursively rendered.
 
 Patch selectors separate ownership from boundary units. `Line` owns one suffix or a missing-line insertion; `Range` owns an interval. Each `Boundary` is exact text or a `LinePrefix`. `Bounds` resolves the left edge first and the right edge in the remaining input. One target byte view owns a lazy line index per immutable snapshot; the post-splice snapshot gets its own index.
 
@@ -61,6 +61,18 @@ A `Binding` describes one effective key, optional fixed text, and raw or quoted 
 [The planner](../src/plan.rs) combines source results, resolved positions and opened targets. An `Item` carries candidate bytes, verdict, privacy and a publication condition. A line selector owns its suffix; a range selector owns its interval. All patch edits locate on the same target snapshot and must preserve their locators and converge on the candidate. The full observed file digest guards replacement, even when only one range is owned or overwrite was explicit.
 
 [Reports](../src/out.rs) project this plan, while [publication](../src/commit.rs) records actual outcomes. A comparison view and script cache provide no write permission. Private candidates bypass detailed previews and use private publication; actual private writes redact the summary's byte count. Debug projections omit private bytes, content fingerprints and lengths.
+
+## Recording and write scope
+
+Recording and deployment are projections of one admitted layout. A located declaration carries a role, selector, body, capture capability, writable source span and complete declaration span. `Patch` supplies write intent and capture; `Record` supplies capture only. A complete `Document` retains literal parts and references to those same declarations. Its root role decides whole-document ownership; a record root leaves existing-target ownership with active patch children.
+
+The source reader pairs tags once and reuses the closed expression vocabulary. It does not parse the target language. Line location returns both the value suffix and the reconstruction extent including its prefix. Complete capture consumes that extent once, retains indentation/endings as context, and reinserts the declaration. Literal encoding is reversible, including template openings and backslashes at active tag boundaries. Only root → located child → exclusive seal nesting is admitted.
+
+The planner reads target presence before choosing complete materialization or partial application. Existing partial targets evaluate only active bodies; passive ciphertext remains closed. Privacy is derived from all dependencies, including passive records, so an active public edit cannot expose their surrounding text. A record-only existing target has no publication or ACL-repair effect. Updating an active patch copies previous passive fingerprints instead of blessing newly observed values.
+
+A missing complete target materializes all parts and carries emitted value ranges. The shared locator must find exactly those ranges before a candidate can publish. This prevents a convergent selector from silently pointing at a different occurrence. Existing-target location failure has no complete-document fallback. Whole ownership continues to use its separate authenticated file slot.
+
+Write-back collects all located values, groups shared-definition candidates and reconstructs literal context around admitted declarations. It refuses unfilled private children before complete capture; there is no plaintext fallback. `absorb --whole` changes a fragment-only source into a complete record without changing write scope. Ordinary absorb refreshes complete sources; apply never writes them back. Explicit seal selection, private editing and inventory rotation traverse both roles through the same layout. No plaintext snapshot database, target-language parser or generic merge layer is introduced.
 
 ## Reverse flow and one writer
 
@@ -81,7 +93,7 @@ flowchart LR
 
 All selected candidates must be representable before source publication begins. Associated target records are confirmed after the relevant source writes succeed. Selected unchanged observations can also be confirmed, while unselected consumers keep their earlier records. Updating shared data does not deploy those consumers or erase their ability to prove that an old target was unchanged. Repeating absorb therefore cannot roll back a newly collected value from an untouched copy.
 
-Explicit seal operations [resolve one selection](../src/writeback/secrets.rs) before taking input. A patch name can forward through a binding to an independently named data key. Source input is the raw definition value; target input passes through capture. Ordinary `edit` opens declarations so malformed configuration remains repairable. Interactive local-seal editing instead expands a source into a private session and conditionally publishes ciphertext after cleanup.
+Explicit seal operations [resolve one selection](../src/writeback/secrets.rs) before taking input. A fragment name can forward through a binding to an independently named data key. Source input is the raw definition value; target input passes through capture. Ordinary `edit` opens declarations so malformed configuration remains repairable. Interactive local-seal editing instead expands a source into a private session and conditionally publishes ciphertext after cleanup.
 
 ## Ciphertext maintenance and recovery
 

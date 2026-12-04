@@ -433,7 +433,8 @@ mod tests {
             crate::content::Rendered::Whole(bytes) => assert_eq!(bytes, b"sh"),
             crate::content::Rendered::Private(_)
             | crate::content::Rendered::Sealed(_)
-            | crate::content::Rendered::Patch(_) => {
+            | crate::content::Rendered::Fragments(_)
+            | crate::content::Rendered::Document(_) => {
                 panic!("no block in this source")
             }
         }

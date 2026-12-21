@@ -11,7 +11,7 @@ use handlebars::template::{HelperTemplate, Parameter, TemplateElement};
 use handlebars::{Path, PathSeg, Template};
 
 use crate::diag::{Code, Diag, Error};
-use crate::lexical;
+use crate::lexical::{self, Scope, block_name};
 use crate::patch::{Boundary, Bounds, LinePrefix, Selector};
 use crate::seal;
 
@@ -156,9 +156,10 @@ impl Rendered {
 mod render;
 pub use render::Renderer;
 use render::binding;
-pub(crate) use render::{Binding, dependencies};
+pub(crate) use render::{Binding, references};
 
 mod source;
+use source::Following;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -438,7 +439,7 @@ pub(crate) struct SourceBlock {
     pub(crate) block: Block,
     pub(crate) span: Range<usize>,
     pub(crate) capture: Capture,
-    pub(crate) declaration: Range<usize>,
+    pub(crate) opening: Range<usize>,
     pub(crate) content: Range<usize>,
     pub(crate) template: Option<Template>,
 }
@@ -509,82 +510,12 @@ pub(crate) fn starts_seal(source: &[u8]) -> bool {
         .is_some_and(|(opening, name, _)| opening && name == b"seal")
 }
 
-pub(crate) fn has_seal(source: &[u8]) -> bool {
-    starts_seal(source)
-        || lexical::tags(source).iter().any(|tag| {
-            block_name(tag.inner(source))
-                .is_some_and(|(opening, name, _)| opening && name == b"seal")
-        })
-}
-
-/// The byte spans of the seal bodies in `source`, in source order.
-///
-/// `edit` slices a source's bodies out and writes new ones back in; the spans are what makes a
-/// write land in the body and nowhere else. The walk reads tags as the grammar does, so a
-/// `{{#seal}}` inside a comment or behind a backslash is text. `None` means the tags do not pair
-/// — a tree could never produce that, but an edited temporary file can.
-pub(crate) fn seal_spans(source: &[u8]) -> Option<Vec<std::ops::Range<usize>>> {
-    let mut spans = Vec::new();
-    let mut open: Option<usize> = None;
-    for tag in lexical::tags(source) {
-        match block_tag(tag.inner(source), "seal") {
-            Some(true) => {
-                if open.is_some() {
-                    return None;
-                }
-                open = Some(tag.close + 2);
-            }
-            Some(false) => spans.push(open.take()?..tag.open),
-            None => {}
-        }
-    }
-    if open.is_some() {
-        return None;
-    }
-    Some(spans)
-}
-
-/// Whether a tag is a seal's open or close, read from its inner text. `seal` takes no arguments,
-/// so a tag that carries any is not a seal tag: the tree refuses that source before this runs.
-fn block_tag(inner: &[u8], name: &str) -> Option<bool> {
-    let (opening, found, rest) = block_name(inner)?;
-    if found != name.as_bytes() || ((!opening || name == "seal") && !rest.is_empty()) {
-        return None;
-    }
-    Some(opening)
-}
-
-fn block_name(inner: &[u8]) -> Option<(bool, &[u8], &[u8])> {
-    let mut cursor = skip_air(inner, 0);
-    let opening = match inner.get(cursor)? {
-        b'#' => true,
-        b'/' => false,
-        _ => return None,
-    };
-    cursor = skip_air(inner, cursor + 1);
-    let start = cursor;
-    while inner.get(cursor).is_some_and(|&byte| is_name(byte)) {
-        cursor += 1;
-    }
-    Some((opening, &inner[start..cursor], &inner[skip_air(inner, cursor)..]))
-}
-
-fn skip_air(inner: &[u8], mut cursor: usize) -> usize {
-    while inner.get(cursor).is_some_and(|&byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b'~'))
-    {
-        cursor += 1;
-    }
-    cursor
-}
-
-fn is_name(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
-}
+pub(crate) use source::seal_spans;
 
 /// Encodes a whole-file literal. Binary files bypass template parsing in both directions.
 pub(crate) fn literal_source(spell: &str, mut target: Vec<u8>) -> Result<Vec<u8>, Error> {
     if std::str::from_utf8(&target).is_ok() && target.windows(2).any(|v| v == b"{{") {
-        target = source::encode_literal(spell, &target, false)?;
+        target = Scope::Template.encode_literal(spell, &target, Following::End)?;
     }
     Ok(target)
 }
@@ -592,7 +523,7 @@ pub(crate) fn literal_source(spell: &str, mut target: Vec<u8>) -> Result<Vec<u8>
 /// Encode literal bytes immediately before an active closing tag. Backslash parity keeps
 /// literal openings and trailing backslashes reversible without evaluating captured text.
 pub fn escape(spell: &str, target: &[u8]) -> Result<Vec<u8>, Error> {
-    source::encode_literal(spell, target, true)
+    Scope::Template.encode_literal(spell, target, Following::Tag)
 }
 
 fn check_patch_shape(spell: &str, block: &HelperTemplate, at: (usize, usize)) -> Result<(), Error> {

@@ -1588,7 +1588,8 @@ mod shell {
     }
     #[cfg(not(windows))]
     pub fn writer(text: &str) -> (&'static str, String) {
-        ("writer.sh", format!("#!/bin/sh\nprintf '%s\\n' '{text}' > \"$1\"\n"))
+        let quoted = shlex::try_quote(text).unwrap();
+        ("writer.sh", format!("#!/bin/sh\nprintf '%s' {quoted} > \"$1\"\n"))
     }
 }
 

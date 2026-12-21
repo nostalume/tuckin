@@ -1,6 +1,86 @@
 use super::*;
 
 #[test]
+fn independent_connections_with_equal_passwords_keep_their_own_shared_definitions() {
+    let f = fixture_with(concat!(
+        "[data]\n",
+        "documents_sync_password = { seal = '' }\n",
+        "photos_sync_password = { seal = '' }\n",
+    ));
+    let (_keys, identity) = f.prepare_seals();
+    let source = concat!(
+        "{{#patch}}\n",
+        "{{#patch name=\"password\" prefix=\"password =\"}} ",
+        "{{quote documents_sync_password}}{{/patch}}\n",
+        "{{/patch}}\n",
+    );
+    f.source("home/documents.toml", source);
+    f.source("home/photos.toml", source.replace("documents_sync_", "photos_sync_"));
+    f.source("home/documents-password.txt", "{{documents_sync_password}}\n");
+    f.source("home/photos-password.txt", "{{photos_sync_password}}\n");
+    for path in ["home/documents.toml", "home/photos.toml"] {
+        assert_success(tuckin_secret_input(
+            f.repo.path(),
+            &["edit", path, "--seal=password"],
+            &identity,
+            b"same-demo-password",
+        ));
+    }
+    let key = slash(&identity);
+    let envs = [("AGE_IDENTITY_FILE", key.as_str())];
+    assert_success(tuckin_age(f.repo.path(), &["apply", "--no-scripts"], &envs));
+    let config = f.repo.path().join("tuckin.toml");
+    let before: toml::Value = toml::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+    let photo_client = fs::read(f.target.path().join("photos.toml")).unwrap();
+    let photo_password = fs::read(f.target.path().join("photos-password.txt")).unwrap();
+    assert_eq!(photo_client, b"password = \"same-demo-password\"\n");
+    assert_eq!(photo_password, b"same-demo-password\n");
+
+    let edited = assert_success(tuckin_secret_input(
+        f.repo.path(),
+        &["edit", "home/documents.toml", "--seal=password"],
+        &identity,
+        b"documents-next",
+    ));
+    assert!(String::from_utf8_lossy(&edited.stdout).contains("data.documents_sync_password"));
+    assert_success(tuckin_age(
+        f.repo.path(),
+        &["apply", "--no-scripts", "home/documents.toml", "home/documents-password.txt"],
+        &envs,
+    ));
+    assert_eq!(
+        fs::read(f.target.path().join("documents.toml")).unwrap(),
+        b"password = \"documents-next\"\n"
+    );
+    assert_eq!(
+        fs::read(f.target.path().join("documents-password.txt")).unwrap(),
+        b"documents-next\n"
+    );
+
+    f.target("documents.toml", "password = \"collected-demo-password\"\n");
+    assert_success(tuckin_age(
+        f.repo.path(),
+        &["absorb", "home/documents.toml", "--seal=password"],
+        &envs,
+    ));
+    assert_success(tuckin_age(
+        f.repo.path(),
+        &["apply", "--no-scripts", "home/documents-password.txt"],
+        &envs,
+    ));
+    assert_eq!(
+        fs::read(f.target.path().join("documents-password.txt")).unwrap(),
+        b"collected-demo-password\n"
+    );
+    let after: toml::Value = toml::from_str(&fs::read_to_string(config).unwrap()).unwrap();
+    assert_eq!(before["data"]["photos_sync_password"], after["data"]["photos_sync_password"]);
+    assert_eq!(fs::read(f.target.path().join("photos.toml")).unwrap(), photo_client);
+    assert_eq!(fs::read(f.target.path().join("photos-password.txt")).unwrap(), photo_password);
+    assert_eq!(fs::read_to_string(f.repo.path().join("home/documents.toml")).unwrap(), source);
+    assert!(assert_success(tuckin_age(f.repo.path(), &["diff"], &envs)).stdout.is_empty());
+}
+
+#[test]
 fn complete_record_preserves_software_changes_and_restores_a_missing_file() {
     let f = fixture();
     f.source(
@@ -10,12 +90,18 @@ fn complete_record_preserves_software_changes_and_restores_a_missing_file() {
             "{{#patch prefix=\"account=\" name=\"account\"}}alice{{/patch}}",
         ),
     );
-    let initial =
-        b"literal=\\{{not_a_template}}\r\n\truntime=old\r\n\taccount=alice\r\nother=42\r\n";
+    let initial = concat!(
+        "literal=\\{{not_a_template}}\r\nsources = ['{{ env(\"HOME\") }}/projects']\r\n",
+        "sample={{#seal}}demo{{/seal}} {{! example }}\r\n",
+        "\truntime=old\r\n\taccount=alice\r\nother=42\r\n"
+    )
+    .as_bytes();
     f.target("a.txt", initial);
     assert_success(tuckin(f.repo.path(), &["absorb", "--whole", "home/a.txt"]));
     let source = fs::read_to_string(f.repo.path().join("home/a.txt")).unwrap();
     assert!(source.starts_with("{{#record}}"));
+    assert!(source.contains("sources = ['{{ env(\"HOME\") }}/projects']"));
+    assert!(source.contains(r"sample=\{{#seal}}demo\{{/seal}} \{{! example }}"));
     assert!(source.contains("name=\"runtime\""));
     assert_success(tuckin(f.repo.path(), &["apply", "--no-scripts", "home/a.txt"]));
     let changed = String::from_utf8(initial.to_vec())
@@ -170,7 +256,10 @@ fn complete_documents_share_seal_selection_rotation_and_target_recovery() {
                 "{{#patch prefix=\"x=\"}}1{{/patch}}",
             ),
         );
-        f.target("a.txt", "token=private-token\nuser=private-user\nx=1\nother=42\n");
+        f.target(
+            "a.txt",
+            "{{ 'unfinished\ntoken=private-token\nuser=private-user\nx=1\nother=42\n",
+        );
         for name in ["token", "user"] {
             assert_success(tuckin_age(
                 f.repo.path(),
@@ -222,7 +311,7 @@ fn complete_documents_share_seal_selection_rotation_and_target_recovery() {
         ));
         assert_eq!(
             fs::read(f.target.path().join("a.txt")).unwrap(),
-            b"token=edited-token\nuser=private-user\nx=1\nother=42\n"
+            b"{{ 'unfinished\ntoken=edited-token\nuser=private-user\nx=1\nother=42\n"
         );
         f.target("a.txt", "token=recovered-token\nuser=recovered-user\nx=1\nother=43\n");
         let missing = slash(&old.with_file_name("missing-identity"));
@@ -253,7 +342,7 @@ fn complete_documents_share_seal_selection_rotation_and_target_recovery() {
 fn protected_edit_collapses_local_seals_inside_a_complete_record() {
     let f = fixture();
     let (keys, identity) = f.prepare_seals();
-    let source = "{{#record}}\n{{#record name=\"token\" prefix=\"token=\"}}{{#seal}}{{/seal}}{{/record}}\n{{/record}}\n";
+    let source = "{{#record}}\n{{ 'unfinished\n{{#record name=\"token\" prefix=\"token=\"}}{{#seal}}{{/seal}}{{/record}}\n{{/record}}\n";
     f.source("home/a.txt", source);
     let edited = source.replace("{{#seal}}", "{{#seal}}private-editor-value");
     let (name, body) = shell::writer(&edited);
@@ -267,7 +356,10 @@ fn protected_edit_collapses_local_seals_inside_a_complete_record() {
             .contains("private-editor-value")
     );
     assert_success(tuckin_age(f.repo.path(), &["apply", "--no-scripts", "home/a.txt"], &env));
-    assert_eq!(fs::read(f.target.path().join("a.txt")).unwrap(), b"token=private-editor-value\n");
+    assert_eq!(
+        fs::read(f.target.path().join("a.txt")).unwrap(),
+        b"{{ 'unfinished\ntoken=private-editor-value\n"
+    );
 }
 
 #[test]

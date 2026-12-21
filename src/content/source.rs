@@ -16,7 +16,6 @@ pub(super) fn layout(spell: &str, source: &[u8]) -> Result<SourceLayout, Error> 
     if std::str::from_utf8(source).is_err() || !source.windows(2).any(|part| part == b"{{") {
         return Ok(SourceLayout::Plain);
     }
-    lexical::check(spell, source)?;
     let reader = Reader::new(spell, source)?;
     let roots = reader.blocks(0..source.len());
     if roots.is_empty() {
@@ -76,11 +75,19 @@ fn has_values(template: &Template) -> bool {
 
 impl<'a> Reader<'a> {
     fn new(spell: &'a str, source: &'a [u8]) -> Result<Self, Error> {
-        let tags = lexical::tags(source);
-        let mut pairs = vec![None; tags.len()];
-        let mut stack: Vec<(usize, Vec<u8>)> = Vec::new();
-        for (index, tag) in tags.iter().enumerate() {
-            let Some((opening, name, rest)) = block_name(tag.inner(source)) else { continue };
+        let mut cursor = lexical::Cursor::new(source);
+        let mut tags = Vec::new();
+        let mut pairs = Vec::new();
+        let mut stack: Vec<(usize, &[u8], Scope)> = Vec::new();
+        loop {
+            let scope = stack.last().map_or(Scope::Template, |frame| frame.2);
+            let Some(tag) = cursor.next_tag(scope) else { break };
+            lexical::check(spell, source, &tag)?;
+            let index = tags.len();
+            let inner = tag.inner(source);
+            tags.push(tag);
+            pairs.push(None);
+            let Some((opening, name, rest)) = block_name(inner) else { continue };
             if opening {
                 if stack.len() == 3 {
                     return Err(syntax(
@@ -88,12 +95,20 @@ impl<'a> Reader<'a> {
                         "only a document, a located fragment and its seal may nest",
                     ));
                 }
-                stack.push((index, name.to_vec()));
+                let body = match name {
+                    b"seal" if scope == Scope::Seal => {
+                        return Err(syntax(spell, "a seal cannot nest another seal"));
+                    }
+                    b"seal" => Scope::Seal,
+                    b"patch" | b"record" if stack.is_empty() && rest.is_empty() => Scope::Context,
+                    _ => Scope::Template,
+                };
+                stack.push((index, name, body));
             } else {
                 if !rest.is_empty() {
                     return Err(syntax(spell, "a closing declaration takes no arguments"));
                 }
-                let Some((open, expected)) = stack.pop() else {
+                let Some((open, expected, _)) = stack.pop() else {
                     return Err(syntax(spell, "a closing block has no opening declaration"));
                 };
                 if name != expected {
@@ -204,8 +219,13 @@ impl<'a> Reader<'a> {
         let mut template = Template::new();
         let position = self.mapping.clone();
         let mut cursor = range.start;
-        for tag in self.tags.iter().filter(|tag| range.contains(&tag.open)) {
-            let literal = decode_literal(self.spell, &self.source[cursor..tag.open], true)?;
+        let start = self.tags.partition_point(|tag| tag.open < range.start);
+        for tag in self.tags[start..].iter().take_while(|tag| tag.open < range.end) {
+            let literal = Scope::Template.decode_literal(
+                self.spell,
+                &self.source[cursor..tag.open],
+                Following::Tag,
+            )?;
             if !literal.is_empty() {
                 template.elements.push(TemplateElement::RawString(
                     String::from_utf8(literal).expect("source is UTF-8"),
@@ -247,8 +267,16 @@ impl<'a> Reader<'a> {
             template.mapping.push(at);
             cursor = if raw.starts_with(b"{{!") { self.after_tag(tag) } else { tag.close + 2 };
         }
-        let active_after = self.tags.binary_search_by_key(&range.end, |tag| tag.open).is_ok();
-        let literal = decode_literal(self.spell, &self.source[cursor..range.end], active_after)?;
+        let following = if self.tags.binary_search_by_key(&range.end, |tag| tag.open).is_ok() {
+            Following::Tag
+        } else {
+            Following::End
+        };
+        let literal = Scope::Template.decode_literal(
+            self.spell,
+            &self.source[cursor..range.end],
+            following,
+        )?;
         if !literal.is_empty() {
             template.elements.push(TemplateElement::RawString(
                 String::from_utf8(literal).expect("source is UTF-8"),
@@ -272,13 +300,28 @@ impl<'a> Reader<'a> {
     ) -> Result<Vec<Part>, Error> {
         let mut parts = Vec::new();
         let mut cursor = range.start;
-        for open in self.blocks(range.clone()) {
-            let prefix = self.text(cursor..self.tags[open].open)?;
-            push_text(self.spell, prefix, &mut parts)?;
-            parts.push(Part::Slot(self.push_slot(open, blocks, ordinal)?));
-            cursor = self.after(self.close(open));
+        let mut index = self.tags.partition_point(|tag| tag.open < cursor);
+        while cursor < range.end {
+            // Only comments and child declarations can interrupt literal context.
+            let end = self.tags[index].open;
+            if cursor < end {
+                let text = Scope::Context.decode_literal(
+                    self.spell,
+                    &self.source[cursor..end],
+                    Following::Tag,
+                )?;
+                parts.push(Part::Text(text));
+            }
+            if end == range.end {
+                break;
+            }
+            if let Some(close) = self.pairs[index] {
+                parts.push(Part::Slot(self.push_slot(index, blocks, ordinal)?));
+                index = close;
+            }
+            cursor = self.after(index);
+            index += 1;
         }
-        push_text(self.spell, self.text(cursor..range.end)?, &mut parts)?;
         Ok(parts)
     }
 
@@ -361,7 +404,7 @@ impl<'a> Reader<'a> {
             block: Block { index, role, name, selector, body, seal },
             span,
             capture,
-            declaration: self.declaration(open),
+            opening: self.tags[open].open..self.tags[open].close + 2,
             content: self.body(open),
             template,
         })
@@ -386,20 +429,20 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn push_text(spell: &str, template: Template, parts: &mut Vec<Part>) -> Result<(), Error> {
-    for element in template.elements {
-        match element {
-            TemplateElement::RawString(text) => parts.push(Part::Text(text.into_bytes())),
-            TemplateElement::Comment(_) => {}
-            _ => {
-                return Err(syntax(
-                    spell,
-                    "complete document context is literal; put dynamic values in located fragments",
-                ));
+/// The private editor replaces ciphertext with escaped bytes. Pair the same declarations
+/// without admitting those bytes as base64 or including them in an editor diagnostic.
+pub(crate) fn seal_spans(source: &[u8]) -> Option<Vec<Range<usize>>> {
+    let reader = Reader::new("", source).ok()?;
+    let mut spans = Vec::new();
+    for (open, tag) in reader.tags.iter().enumerate() {
+        if let Some((true, b"seal", rest)) = block_name(tag.inner(source)) {
+            if !rest.is_empty() {
+                return None;
             }
+            spans.push(reader.raw_body(open));
         }
     }
-    Ok(())
+    Some(spans)
 }
 
 fn selector(
@@ -493,13 +536,9 @@ pub(super) fn record_source(
             return Err(collection_error(spell, "disjoint fragment reconstruction extents"));
         }
         append_context(spell, &target[cursor..at.extent.start], &mut out)?;
-        let declaration = &source[slot.declaration.clone()];
-        let tags = lexical::tags(declaration);
-        let first = tags.first().expect("an admitted fragment has an opening tag");
-        let opening = &declaration[..first.close + 2];
         let body = &source[slot.content.clone()];
         let at_start = line_air(&out);
-        out.extend_from_slice(opening);
+        out.extend_from_slice(&source[slot.opening.clone()]);
         if at_start
             && (matches!(slot.block.selector, Selector::Range(_))
                 || body.starts_with(b"\n")
@@ -527,8 +566,8 @@ impl SourceBlock {
         source: &[u8],
         value: &[u8],
     ) -> Result<Vec<u8>, Error> {
-        let mut encoded = encode_literal(spell, value, true)?;
-        if line_air(&source[..self.declaration.start])
+        let mut encoded = Scope::Template.encode_literal(spell, value, Following::Tag)?;
+        if line_air(&source[..self.opening.start])
             && (encoded.starts_with(b"\n") || encoded.starts_with(b"\r\n"))
         {
             encoded.insert(0, b'\n');
@@ -546,85 +585,94 @@ fn append_context(spell: &str, text: &[u8], out: &mut Vec<u8>) -> Result<(), Err
     std::str::from_utf8(text).map_err(|_| {
         collection_error(spell, "UTF-8 literal context; encrypt non-text regions before recording")
     })?;
-    out.extend(encode_literal(spell, text, true)?);
+    out.extend(Scope::Context.encode_literal(spell, text, Following::Tag)?);
     Ok(())
 }
 
-pub(super) fn decode_literal(
-    spell: &str,
-    source: &[u8],
-    active_after: bool,
-) -> Result<Vec<u8>, Error> {
-    if !active_after && !source.windows(2).any(|part| part == b"{{") {
-        return Ok(source.to_vec());
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Following {
+    End,
+    Tag,
+}
+
+impl Scope {
+    pub(super) fn decode_literal(
+        self,
+        spell: &str,
+        text: &[u8],
+        following: Following,
+    ) -> Result<Vec<u8>, Error> {
+        if following == Following::End && !text.windows(2).any(|part| part == b"{{") {
+            return Ok(text.to_vec());
+        }
+        self.literal(spell, text, following, Direction::Decode)
     }
-    let mut out = Vec::with_capacity(source.len());
-    let mut i = 0;
-    while i < source.len() {
-        if source[i] == b'\\' {
+
+    pub(super) fn encode_literal(
+        self,
+        spell: &str,
+        text: &[u8],
+        following: Following,
+    ) -> Result<Vec<u8>, Error> {
+        if std::str::from_utf8(text).is_err() && text.windows(2).any(|v| v == b"{{") {
+            return Err(binary_template(spell));
+        }
+        self.literal(spell, text, following, Direction::Encode)
+    }
+
+    fn literal(
+        self,
+        spell: &str,
+        text: &[u8],
+        following: Following,
+        direction: Direction,
+    ) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::with_capacity(text.len());
+        let mut i = 0;
+        while i < text.len() {
             let start = i;
-            while source.get(i) == Some(&b'\\') {
+            while i < text.len() && !matches!(text[i], b'\\' | b'{') {
+                i += 1;
+            }
+            out.extend_from_slice(&text[start..i]);
+            let start = i;
+            while text.get(i) == Some(&b'\\') {
                 i += 1;
             }
             let count = i - start;
-            if source[i..].starts_with(b"{{") {
-                if count % 2 == 0 {
-                    return Err(syntax(
-                        spell,
-                        "an unterminated or unsupported tag occurs in literal text",
-                    ));
-                }
-                out.resize(out.len() + count / 2, b'\\');
-                out.extend_from_slice(b"{{");
-                i += 2;
-            } else {
-                out.resize(
-                    out.len() + if active_after && i == source.len() { count / 2 } else { count },
-                    b'\\',
-                );
+            let rest = &text[i..];
+            let opening = rest.strip_prefix(b"{{");
+            let active = opening.is_some_and(|inner| self.recognizes(inner));
+            // A final single brace also meets the next tag's opening brace.
+            let edge = following == Following::Tag && (rest.is_empty() || rest == b"{");
+            let quoted = match direction {
+                Direction::Encode => active,
+                Direction::Decode => opening.is_some() && count % 2 == 1,
+            };
+            if active && !quoted {
+                return Err(syntax(
+                    spell,
+                    "an unterminated or unsupported tag occurs in literal text",
+                ));
             }
-        } else if source[i..].starts_with(b"{{") {
-            return Err(syntax(spell, "an unterminated or unsupported tag occurs in literal text"));
-        } else {
-            out.push(source[i]);
-            i += 1;
+            let slashes = match direction {
+                _ if opening.is_none() && !edge => count,
+                Direction::Encode => 2 * count + usize::from(quoted),
+                Direction::Decode => count / 2,
+            };
+            out.resize(out.len() + slashes, b'\\');
+            let width = if quoted { 2 } else { rest.len().min(1) };
+            out.extend_from_slice(&rest[..width]);
+            i += width;
         }
+        Ok(out)
     }
-    Ok(out)
 }
 
-pub(super) fn encode_literal(
-    spell: &str,
-    text: &[u8],
-    active_after: bool,
-) -> Result<Vec<u8>, Error> {
-    if std::str::from_utf8(text).is_err() && text.windows(2).any(|v| v == b"{{") {
-        return Err(binary_template(spell));
-    }
-    let mut out = Vec::with_capacity(text.len());
-    let mut i = 0;
-    while i < text.len() {
-        let start = i;
-        while text.get(i) == Some(&b'\\') {
-            i += 1;
-        }
-        let count = i - start;
-        if text[i..].starts_with(b"{{") {
-            out.resize(out.len() + 2 * count + 1, b'\\');
-            out.extend_from_slice(b"{{");
-            i += 2;
-        } else {
-            out.resize(
-                out.len() + if active_after && i == text.len() { 2 * count } else { count },
-                b'\\',
-            );
-            if i < text.len() {
-                out.push(text[i]);
-                i += 1;
-            }
-        }
-    }
-    Ok(out)
+#[derive(Clone, Copy)]
+enum Direction {
+    Encode,
+    Decode,
 }
 
 #[cfg(test)]
@@ -636,6 +684,92 @@ mod tests {
             crate::data::Data::load(None, &[]).unwrap(),
             crate::seal::Vault::from_environment(),
         )
+    }
+
+    #[test]
+    fn only_located_values_evaluate_inside_a_document() {
+        let source = br#"{{#record}}
+sources = ['{{ env("HOME") }}/projects']
+{{#each users}}{{ name ~ "!" }}{{/each}}
+{{! metadata }}
+{{#patch prefix="threads = "}}4{{/patch}}
+{{/record}}"#;
+        let admitted = layout("home/x", source).unwrap();
+        assert!(admitted.dependencies().next().is_none());
+        let SourceLayout::Document(doc) = admitted else { panic!("a document") };
+        let expected = b"sources = ['{{ env(\"HOME\") }}/projects']\n{{#each users}}{{ name ~ \"!\" }}{{/each}}\nthreads = 4\n";
+        assert_eq!(renderer().materialize("home/x", &doc).unwrap().bytes, expected);
+    }
+
+    #[test]
+    fn context_round_trips_at_real_tag_boundaries() {
+        for text in [
+            "{{ home }}",
+            "{{ env(\"HOME\") }}",
+            "{{#patches}}",
+            "{{#seal}}",
+            "{{/record}}",
+            "{{! comment }}",
+            "{{#record prefix=\"x=\"}}",
+            "{{ #patch }}",
+            "{{{#seal}}",
+            "{{ 'unfinished",
+            "{",
+            "{{",
+            "{{{",
+            "\\{",
+            "\\{{",
+            "\\{{{",
+            "\\{{home}}",
+            "\\\\{{! x }}",
+            "{{/patch}}{{#patch}}",
+            "{{#each users}}\r\n{{/each}}\r\n",
+        ] {
+            for whole in [false, true] {
+                let target = text.as_bytes();
+                let source = record_source("home/x", b"", &[], target, whole).unwrap();
+                let SourceLayout::Document(doc) = layout("home/x", &source).unwrap() else {
+                    panic!("a document")
+                };
+                assert!(doc.blocks.is_empty());
+                assert_eq!(
+                    renderer().materialize("home/x", &doc).unwrap().bytes,
+                    target,
+                    "{text:?}"
+                );
+                assert_eq!(
+                    record_source("home/x", &source, &doc.blocks, target, whole).unwrap(),
+                    source
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_escapes_and_live_bindings_keep_their_roles() {
+        let source = br#"{{#patch}}
+\{{ home }} {{ home }} {{user}}
+{{#patch prefix="name="}}{{user}}{{/patch}}
+{{/patch}}"#;
+        let admitted = layout("home/x", source).unwrap();
+        assert_eq!(admitted.dependencies().collect::<Vec<_>>(), ["user"]);
+        let SourceLayout::Document(doc) = admitted else { panic!("a document") };
+        assert!(matches!(&doc.parts[0], Part::Text(t) if t == b"{{ home }} {{ home }} {{user}}\n"));
+    }
+
+    #[test]
+    fn malformed_reserved_tags_are_not_literal_context() {
+        for invalid in [
+            "{{!",
+            "{{#record}}{{!-- missing end {{/record}}",
+            "{{#record}}{{#seal}}AAAA{{/seal}}{{/record}}",
+            "{{#record}}{{#patch prefix=\"a\" prefix=\"b\"}}x{{/patch}}{{/record}}",
+            "{{#record}}{{#patch prefix=\"a\"}}{{~name}}{{/patch}}{{/record}}",
+            "{{#record}}{{#patch prefix=\"a\"}}x{{/record}}{{/record}}",
+            "{{#record}}{{#patch",
+        ] {
+            assert!(layout("home/x", invalid.as_bytes()).is_err(), "{invalid}");
+        }
     }
 
     #[test]
@@ -654,16 +788,21 @@ mod tests {
         let mut words = vec![Vec::new()];
         for length in 0..=7 {
             for word in &words {
-                for following in [false, true] {
-                    let encoded = encode_literal("home/x", word, following).unwrap();
-                    assert_eq!(decode_literal("home/x", &encoded, following).unwrap(), *word);
+                for scope in [Scope::Template, Scope::Context] {
+                    for following in [Following::End, Following::Tag] {
+                        let encoded = scope.encode_literal("home/x", word, following).unwrap();
+                        assert_eq!(
+                            scope.decode_literal("home/x", &encoded, following).unwrap(),
+                            *word
+                        );
+                    }
                 }
             }
             if length < 7 {
                 words = words
                     .into_iter()
                     .flat_map(|word| {
-                        [b'\\', b'{', b'}', b'x', b'y'].into_iter().map(move |byte| {
+                        (*b"\\{}xy").into_iter().map(move |byte| {
                             let mut next = word.clone();
                             next.push(byte);
                             next
@@ -678,9 +817,15 @@ mod tests {
     fn complete_recording_round_trips_line_frames_without_prefix_duplication() {
         for indent in ["", " ", "\t", " \t "] {
             for ending in ["", "\n", "\r\n"] {
-                for value in ["", "v", "中", "🙂", "{{x}}", "\\{{x}}", "\"quoted\"", "x\\"] {
+                for value in
+                    ["", "v", "中", "🙂", "{", "\\{", "{{x}}", "\\{{x}}", "\"quoted\"", "x\\"]
+                {
                     let mut declaration = b"{{#record prefix=\"x=\" name=\"observed\"}}".to_vec();
-                    declaration.extend(encode_literal("home/x", value.as_bytes(), true).unwrap());
+                    declaration.extend(
+                        Scope::Template
+                            .encode_literal("home/x", value.as_bytes(), Following::Tag)
+                            .unwrap(),
+                    );
                     declaration.extend_from_slice(b"{{/record}}");
                     let admitted = layout("home/x", &declaration).unwrap();
                     let text = format!("literal=\\{{{{x}}}}\n{indent}x={value}{ending}");

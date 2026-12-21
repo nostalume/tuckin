@@ -1,10 +1,6 @@
-//! The two rules the syntax tree cannot witness, plus the tag walk both readers share.
-//!
-//! `~` and a repeated hash key are consumed by the parser before an AST exists — `~` leaves only
-//! trimmed raw strings behind, and a repeated key collapses into one map entry — so they are
-//! refused by a bounded scan over the source bytes. Odd backslash parity quotes `{{`;
-//! even parity leaves it active. Comments and quoted arguments are opaque to the walk.
-//! Admission and private editor wire files use this same rule.
+//! The reader supplies the scope before each tag. Literal context and capture use the same
+//! opening rule. Only active tags need checks for trimming and repeated keys, which the
+//! template parser would otherwise discard.
 
 use std::collections::HashSet;
 
@@ -28,66 +24,121 @@ impl Tag {
     }
 }
 
-/// Every tag in source order, with comment bodies skipped. An unterminated tag ends the walk,
-/// which is the same "no further tag can be read" answer the rules need.
-pub(crate) fn tags(source: &[u8]) -> Vec<Tag> {
-    let mut found = Vec::new();
-    let mut index = 0;
-    while index + 1 < source.len() {
-        if source[index] != b'{' || source[index + 1] != b'{' {
-            index += 1;
-            continue;
-        }
-        if backslashes_before(source, index) % 2 == 1 {
-            index += 2;
-            continue;
-        }
-        if source.get(index + 2) == Some(&b'!') {
-            let end = skip_comment(source, index);
-            found.push(Tag { open: index, close: end.saturating_sub(2), tilde: None });
-            index = end;
-            continue;
-        }
-        let Some((close, tilde)) = scan_tag(source, index) else {
-            break;
-        };
-        found.push(Tag { open: index, close, tilde });
-        index = close + 2;
-    }
-    found
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    Template,
+    Context,
+    Seal,
 }
 
-/// Refuses `~` and a repeated hash key. Both are consumed by the parser before an AST exists:
-/// `~` leaves only trimmed raw strings behind, and a repeated key collapses into one map entry.
-/// The scan reads tags as the grammar does — a `{{` preceded by exactly one backslash is text —
-/// and skips comment bodies and quoted strings, so a `~` or a key inside either is not a hit.
-pub(crate) fn check(spell: &str, source: &[u8]) -> Result<(), Error> {
-    for tag in tags(source) {
-        if let Some(tilde) = tag.tilde {
-            let at = line_column(source, tilde);
-            return Err(forbidden(
-                spell,
-                at,
-                "a tag without `~`",
-                "`~` is a second byte-moving knob; metadata line endings already define the bytes",
-                "remove `~`, and put the tag on its own line if whitespace must move",
-            ));
-        }
-        if let Some(keys) = patch_keys(tag.inner(source)) {
-            let mut seen = HashSet::new();
-            for key in keys {
-                if seen.contains(&key) {
-                    let at = line_column(source, tag.open);
-                    return Err(forbidden(
-                        spell,
-                        at,
-                        format!("`{key}` at most once"),
-                        "a repeated argument has two values; the engine would keep one silently",
-                        "keep one value and remove the other",
-                    ));
-                }
-                seen.insert(key);
+impl Scope {
+    /// The bytes after a potential opening pair. A foreign expression has no closing
+    /// delimiter here: it cannot hide a subsequent declaration, even on the same line.
+    pub(crate) fn recognizes(self, inner: &[u8]) -> bool {
+        match self {
+            Self::Template => true,
+            Self::Context => {
+                inner.starts_with(b"!")
+                    || matches!(block_name(inner), Some((_, b"patch" | b"record" | b"seal", _)))
             }
+            Self::Seal => matches!(block_name(inner), Some((_, b"seal", _))),
+        }
+    }
+}
+
+pub(crate) fn block_name(inner: &[u8]) -> Option<(bool, &[u8], &[u8])> {
+    let mut cursor = skip_air(inner, 0);
+    let opening = match inner.get(cursor)? {
+        b'#' => true,
+        b'/' => false,
+        _ => return None,
+    };
+    cursor = skip_air(inner, cursor + 1);
+    let start = cursor;
+    while inner.get(cursor).is_some_and(|&byte| is_name(byte)) {
+        cursor += 1;
+    }
+    Some((opening, &inner[start..cursor], &inner[skip_air(inner, cursor)..]))
+}
+
+fn skip_air(inner: &[u8], mut cursor: usize) -> usize {
+    while inner.get(cursor).is_some_and(|&byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b'~'))
+    {
+        cursor += 1;
+    }
+    cursor
+}
+
+pub(crate) struct Cursor<'a> {
+    source: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Cursor<'a> {
+    pub(crate) fn new(source: &'a [u8]) -> Self {
+        Self { source, offset: 0 }
+    }
+
+    pub(crate) fn next_tag(&mut self, scope: Scope) -> Option<Tag> {
+        let source = self.source;
+        while self.offset + 1 < source.len() {
+            let open = self.offset;
+            if !source[open..].starts_with(b"{{") {
+                self.offset += 1;
+                continue;
+            }
+            if backslashes_before(source, open) % 2 == 1 {
+                self.offset += 2;
+                continue;
+            }
+            // A literal final '{' can touch a fragment's closing tag. Only the
+            // closing declaration may take precedence over a triple opening here.
+            let inner = &source[open + 2..];
+            let adjacent_close = inner
+                .strip_prefix(b"{")
+                .and_then(block_name)
+                .is_some_and(|(opening, name, _)| !opening && matches!(name, b"patch" | b"record"));
+            if adjacent_close || !scope.recognizes(inner) {
+                self.offset += 1;
+                continue;
+            }
+            let (close, tilde) = if source.get(open + 2) == Some(&b'!') {
+                (skip_comment(source, open)? - 2, None)
+            } else {
+                scan_tag(source, open)?
+            };
+            self.offset = close + 2;
+            return Some(Tag { open, close, tilde });
+        }
+        None
+    }
+}
+
+pub(crate) fn check(spell: &str, source: &[u8], tag: &Tag) -> Result<(), Error> {
+    if let Some(tilde) = tag.tilde {
+        let at = line_column(source, tilde);
+        return Err(forbidden(
+            spell,
+            at,
+            "a tag without `~`",
+            "`~` is a second byte-moving knob; metadata line endings already define the bytes",
+            "remove `~`, and put the tag on its own line if whitespace must move",
+        ));
+    }
+    if let Some(keys) = patch_keys(tag.inner(source)) {
+        let mut seen = HashSet::new();
+        for key in keys {
+            if seen.contains(&key) {
+                let at = line_column(source, tag.open);
+                return Err(forbidden(
+                    spell,
+                    at,
+                    format!("`{key}` at most once"),
+                    "a repeated argument has two values; the engine would keep one silently",
+                    "keep one value and remove the other",
+                ));
+            }
+            seen.insert(key);
         }
     }
     Ok(())
@@ -98,13 +149,13 @@ fn backslashes_before(source: &[u8], index: usize) -> usize {
 }
 
 /// Index just past the comment that starts at `index`, which is `{{!`.
-fn skip_comment(source: &[u8], index: usize) -> usize {
+fn skip_comment(source: &[u8], index: usize) -> Option<usize> {
     let long = source[index..].starts_with(b"{{!--");
     let (needle, from) = if long { (&b"--}}"[..], index + 5) } else { (&b"}}"[..], index + 3) };
     source[from..]
         .windows(needle.len())
         .position(|window| window == needle)
-        .map_or(source.len(), |offset| from + offset + needle.len())
+        .map(|offset| from + offset + needle.len())
 }
 
 /// The index of the `}}` that closes the tag starting at `index`, plus the first `~` outside a
@@ -145,18 +196,8 @@ fn scan_tag(source: &[u8], index: usize) -> Option<(usize, Option<usize>)> {
 /// The hash keys of a `{{#patch ...}}` tag, in source order. Returns `None` for any other tag;
 /// the caller only asks about duplicates, so positional parameters and values need no names.
 fn patch_keys(inner: &[u8]) -> Option<Vec<String>> {
-    let mut cursor = skip_space(inner, 0);
-    if inner.get(cursor) != Some(&b'#') {
-        return None;
-    }
-    cursor += 1;
-    let start = cursor;
-    while inner.get(cursor).is_some_and(|&byte| is_name(byte)) {
-        cursor += 1;
-    }
-    if !matches!(&inner[start..cursor], b"patch" | b"record") {
-        return None;
-    }
+    let (true, b"patch" | b"record", inner) = block_name(inner)? else { return None };
+    let mut cursor = 0;
     let mut keys = Vec::new();
     loop {
         cursor = skip_space(inner, cursor);

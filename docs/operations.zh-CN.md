@@ -115,6 +115,21 @@ tuckin diff --patch home/.config/demo/client.json
 
 Diff 无差异表示没有待写入内容，不代表保存的 record 已包含软件的所有改动；使用 absorb 刷新。需要每次 apply 接管全文件时，将无参根 record 改成根 patch；全文件本地修改保护仍有效。改变根角色是显式改变写入范围，不是合并策略。
 
+### 将表达式留给另一个程序
+
+假设应用启动时会读取 `{{ env("HOME") }}`。在测试仓库中将下面的源保存为 `home/worker.conf`，确保目标文件尚不存在。
+
+```handlebars
+{{#record}}
+sources = ['{{ env("HOME") }}/projects']
+{{#patch prefix="threads = "}}4{{/patch}}
+{{/record}}
+```
+
+运行 `tuckin apply --no-scripts home/worker.conf`。新文件会保留原表达式，并写入 `threads = 4`。以后只管理线程数。运行 `tuckin absorb home/worker.conf` 可刷新保存的上下文。想管理整份文件时，使用无参 `patch` 根即可，里面可以没有子声明。
+
+在定位正文或普通模板中，写 `\{{ home }}` 才能保留 `{{ home }}`。在完整文档的上下文中，只需转义会冲突的标记，例如 `\{{! keep me }}`。如果应用还会将生成的文件作为模板求值，建议把凭据放在单独的非模板输入中。Tuckin 的 `quote` 无法关闭下游求值。
+
 ## 在多个文件中使用同一个私密值
 
 只保存一份值，在使用处引用。在 `tuckin.toml` 已有的 `[data]` 表加入定义：
@@ -161,6 +176,128 @@ tuckin apply --no-scripts home/.config/demo/client.toml home/.config/demo/token.
 ```
 
 已有目标不同时，apply 可能保护它；按前面的比较与选择方法处理。共享由引用建立，不按相同文本推断。彼此独立的秘密应使用不同定义，即使当前值碰巧一样。
+
+<a id="composed"></a>
+
+## 同时管理独立连接与共享凭据
+
+假设有文档同步和照片同步两组连接，每组各有一份客户端配置和一份供本地服务读取的密码文件。服务端把两组连接放在同一配置中，也会自行更新其他设置。这里使用演示文件，无需运行同步软件或服务器。
+
+分别决定三个问题：
+
+| 问题 | 本例的选择 |
+| --- | --- |
+| 恢复时需要保存什么？ | 完整客户端与服务端配置，以及两份密码文件。 |
+| Apply 可以修改已有文件的哪些内容？ | 完整客户端配置和密码文件；服务端只修改声明的用户名。 |
+| 哪些位置使用同一个值？ | 同组客户端与服务端引用同组定义；文档和照片使用各自独立的定义。 |
+
+沿用前面已配置仓库和收件人的环境，只使用假数据。在仓库创建 `home/.config/sync-demo`，在实际目标创建对应的 `~/.config/sync-demo` 目录。先将下面的内容放入**实际目标** `~/.config/sync-demo/service.toml`：
+
+```toml
+[documents]
+username = "documents-demo"
+password-file = "documents-password.txt"
+[photos]
+username = "photos-demo"
+password-file = "photos-password.txt"
+[local]
+scan-interval = 30
+```
+
+在 `tuckin.toml` 已有的 `[data]` 表加入四个定义：
+
+```toml
+[data]
+documents_sync_username = { seal = "" }
+documents_sync_password = { seal = "" }
+photos_sync_username = { seal = "" }
+photos_sync_password = { seal = "" }
+```
+
+名称表达连接对象、用途和字段。数据键在仓库内区分定义，片段名则属于单个源文件。这是命名习惯，没有新增语法或凭据分组功能。不需要保密的用户名也可以使用普通字符串。
+
+在**来源** `home/.config/sync-demo/documents.toml` 写入：
+
+```handlebars
+{{#patch}}
+{{#patch name="username" prefix="username ="}} {{quote documents_sync_username}}{{/patch}}
+{{#patch name="password" prefix="password ="}} {{quote documents_sync_password}}{{/patch}}
+{{/patch}}
+```
+
+用同样的来源创建 `home/.config/sync-demo/photos.toml`，将其中的 `documents_sync_` 替换为 `photos_sync_`。片段名仍用 `username` 和 `password`，文件路径已经区分连接。根 patch 管理完整客户端配置；其他设置应由应用维护的文件不适用这种根角色。
+
+在 `home/.config/sync-demo/documents-password.txt` 写入：
+
+```handlebars
+{{documents_sync_password}}
+```
+
+在 `home/.config/sync-demo/photos-password.txt` 写入：
+
+```handlebars
+{{photos_sync_password}}
+```
+
+本例在两份密码来源末尾各保留一个 LF。定义只保存密码本身，`quote` 添加客户端所需的字符串语法，原始文件再添加自己的换行。Tuckin 不裁剪这两种表示。
+
+在 `home/.config/sync-demo/service.toml` 写入两处声明：
+
+```handlebars
+{{#patch name="documents_username" prefix="username =" after_line="[documents]" before_line="[photos]"}} {{quote documents_sync_username}}{{/patch}}
+{{#patch name="photos_username" prefix="username =" after_line="[photos]" before_line="[local]"}} {{quote photos_sync_username}}{{/patch}}
+```
+
+段落行限定了重复 `username =` 前缀的搜索范围。它们是文本标记，不是 TOML 键查询。片段名用于选择操作，不负责定位目标文本；同一来源里的两个名字需要能够区分。
+
+通过客户端片段填充定义：
+
+```text
+tuckin edit home/.config/sync-demo/documents.toml --seal=username
+tuckin edit home/.config/sync-demo/documents.toml --seal=password
+tuckin edit home/.config/sync-demo/photos.toml --seal=username
+tuckin edit home/.config/sync-demo/photos.toml --seal=password
+```
+
+用户名提示分别输入 `documents-demo`、`photos-demo`，与已有服务端文件一致；其余提示输入演示密码。每条回执会给出实际定义，例如 `data.documents_sync_password`。此时实际目标尚未改变。
+
+保存服务端完整上下文，然后部署五份来源：
+
+```text
+tuckin absorb --whole home/.config/sync-demo/service.toml
+tuckin apply --no-scripts home/.config/sync-demo
+tuckin diff home/.config/sync-demo
+```
+
+Absorb 为服务端来源添加根 record，保留两个绑定。Apply 创建客户端和密码文件，并为服务端文件落实私密保护。再次 apply 应不写入，diff 应以 0 退出，预览不显示密码。若客户端或密码目标原本就存在且内容不同，应先按前面的比较流程决定保留哪份。
+
+只修改文档同步密码时：
+
+```text
+tuckin edit home/.config/sync-demo/documents.toml --seal=password
+tuckin apply --no-scripts home/.config/sync-demo/documents.toml home/.config/sync-demo/documents-password.txt
+```
+
+Edit 沿引用找到 `documents_sync_password`，apply 只部署选中的使用处。即使两组密码先前碰巧相同，照片同步也不改变。修改文档同步用户名时，选择 `--seal=username`，再部署其客户端与共用的服务端配置。真实应用需要重新读取凭据时，由用户另行操作。
+
+如果直接改过文档同步客户端，可在部署历史能辨认改动时使用普通 absorb。明确选择这份实际副本作为准值时：
+
+```text
+tuckin absorb home/.config/sync-demo/documents.toml --seal=password
+tuckin apply --no-scripts home/.config/sync-demo/documents-password.txt
+```
+
+这会更新共享定义，不是在客户端来源中再保存一份密码。两个使用处分别改成不同值时，需要这种显式选择；不会猜测谁最后修改，也不会自动部署全部消费者。
+
+现在把实际服务端的 `scan-interval` 从 30 改为 60。Diff 仍然干净，因为这个字段没有写入意图。Apply 保留修改，但仓库里的记录仍是 30，需要回收才会刷新：
+
+```text
+tuckin absorb home/.config/sync-demo/service.toml
+```
+
+回收后，缺失的服务端文件会恢复为 60，并使用当前凭据定义；已有目标仍只更新两处用户名。在另一台机器上恢复仓库与身份后，apply `home/.config/sync-demo` 即可创建全部五个文件。Tuckin 恢复配置，不创建外部账户，也不启动应用。
+
+段落标记改名或重复时，需要修改定位或恢复预期布局。`E-PA1` 不会退回整文件替换。完整回收前也要声明新增的敏感字段；字面上下文里的未识别秘密不会自动加密。准备出错不写入文件，后续发布失败则可能保留已完成写入。共享定义不会使多个文件成为一项事务。
 
 ## 从多个使用处回收修改
 

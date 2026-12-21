@@ -33,9 +33,8 @@ impl Renderer {
     pub(crate) fn new(data: Data, vault: Vault) -> Self {
         let opened = data
             .definitions()
-            .filter_map(|(address, stored)| {
-                matches!(stored, Stored::Sealed(_)).then(|| (address.clone(), OnceCell::new()))
-            })
+            .filter(|(_, stored)| matches!(stored, Stored::Sealed(_)))
+            .map(|(address, _)| (address.clone(), OnceCell::new()))
             .collect();
         Self { data, vault, opened }
     }
@@ -50,16 +49,15 @@ impl Renderer {
 
     fn render_with(&self, spell: &str, source: &[u8], public: bool) -> Result<Rendered, Error> {
         let layout = source_layout(spell, source)?;
+        let private = self.layout_private(&layout);
         if public
-            && (!matches!(layout, SourceLayout::Plain | SourceLayout::Template { .. })
-                || self.layout_private(&layout))
+            && (!matches!(layout, SourceLayout::Plain | SourceLayout::Template { .. }) || private)
         {
             return Err(evaluation_error(spell, "scripts require a whole public template"));
         }
-        let private = self.layout_private(&layout);
         let rendered = match layout {
             SourceLayout::Plain => Rendered::Whole(if std::str::from_utf8(source).is_ok() {
-                source::decode_literal(spell, source, false)?
+                Scope::Template.decode_literal(spell, source, Following::End)?
             } else {
                 source.to_vec()
             }),
@@ -94,12 +92,13 @@ impl Renderer {
             .iter()
             .map(|slot| {
                 let mut block = slot.block.clone();
-                if block.seal.is_none() && (records || block.role == Role::Patch) {
-                    if let Some(template) = &slot.template {
-                        block.body = self.render_template(spell, template)?.bytes;
-                        if block.body.is_empty() {
-                            return Err(empty_rendered_body(spell, block.index));
-                        }
+                if block.seal.is_none()
+                    && (records || block.role == Role::Patch)
+                    && let Some(template) = &slot.template
+                {
+                    block.body = self.render_template(spell, template)?.bytes;
+                    if block.body.is_empty() {
+                        return Err(empty_rendered_body(spell, block.index));
                     }
                 }
                 Ok(block)
@@ -111,25 +110,13 @@ impl Renderer {
         if matches!(layout, SourceLayout::Sealed(..)) {
             return true;
         }
-        let mut templates = Vec::new();
-        if let SourceLayout::Template { template, .. } = layout {
-            templates.push(template);
+        if layout.blocks().is_some_and(|blocks| blocks.iter().any(|slot| slot.block.seal.is_some()))
+        {
+            return true;
         }
-        if let Some(blocks) = layout.blocks() {
-            if blocks.iter().any(|slot| slot.block.seal.is_some()) {
-                return true;
-            }
-            templates.extend(blocks.iter().filter_map(|slot| slot.template.as_ref()));
-        }
-        for template in templates {
-            for key in references(template) {
-                let Some((_, value)) = self.data.resolve(&key) else { return true };
-                if matches!(value, Stored::Sealed(_)) {
-                    return true;
-                }
-            }
-        }
-        false
+        layout
+            .dependencies()
+            .any(|key| !matches!(self.data.resolve(&key), Some((_, Stored::Plain(_)))))
     }
 
     pub(crate) fn materialize(
@@ -389,21 +376,19 @@ pub(super) fn binding(template: &Template) -> Option<Binding> {
     selected.map(|(key, quoted)| Binding { key, prefix, suffix, quoted })
 }
 
-pub(crate) fn dependencies(spell: &str, source: &[u8]) -> Result<Vec<String>, Error> {
-    let layout = source_layout(spell, source)?;
-    let mut found = BTreeSet::new();
-    if let SourceLayout::Template { template, .. } = &layout {
-        found.extend(references(template));
+impl SourceLayout {
+    pub(crate) fn dependencies(&self) -> impl Iterator<Item = String> + '_ {
+        let whole = match self {
+            Self::Template { template, .. } => Some(template),
+            _ => None,
+        };
+        let children =
+            self.blocks().unwrap_or_default().iter().filter_map(|slot| slot.template.as_ref());
+        whole.into_iter().chain(children).flat_map(references)
     }
-    if let Some(blocks) = layout.blocks() {
-        for template in blocks.iter().filter_map(|slot| slot.template.as_ref()) {
-            found.extend(references(template));
-        }
-    }
-    Ok(found.into_iter().collect())
 }
 
-fn references(template: &Template) -> BTreeSet<String> {
+pub(crate) fn references(template: &Template) -> BTreeSet<String> {
     fn walk(template: &Template, keys: &mut BTreeSet<String>) {
         for element in &template.elements {
             if let TemplateElement::Expression(expression)

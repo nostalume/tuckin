@@ -142,6 +142,8 @@ tuckin absorb --whole home/.tuckin-demo
 
 Tuckin 将声明周围的目标文本保存在 `{{#record}}…{{/record}}` 内。已有目标仍只应用 theme 补丁；目标缺失时才使用完整副本恢复。以后普通 `tuckin absorb home/.tuckin-demo` 同时刷新上下文和声明值；apply 不刷新保存的副本。
 
+如果文件里有其他程序使用的 `{{ home }}`，在完整文档的声明之间原样写即可。在补丁值或普通模板里，要写成 `\{{ home }}` 才能保留原文。
+
 只希望回收而不向运行中的软件强制写入某个值时，将定位片段写为 `record`。两种角色均可引用共享值或使用本地密封。完整回收前先填好全部敏感片段；未声明文本按普通文本保存。参见[完整记录操作](docs/operations.zh-CN.md#complete)。
 
 <a id="seals"></a>
@@ -165,36 +167,36 @@ tuckin apply --no-scripts home/.tuckin-demo-token
 
 ### 一份密码，两个消费者
 
-将共享密码放在一个定义中，把 `webdav_password` 加入练习仓库已有的 `[data]` 表；没有该表时按下面创建：
+将共享密码放在一个定义中，把 `sync_password` 加入练习仓库已有的 `[data]` 表；没有该表时按下面创建：
 
 ```toml
 [data]
-webdav_password = { seal = "" }
+sync_password = { seal = "" }
 ```
 
 在 `~/.tuckin-demo-client.toml` 创建测试目标，内容为 `theme = "light"`。在仓库内创建 `home/.tuckin-demo-client.toml`，写入以下补丁。密码行缺失时插在主题前，之后再运行则更新该行。
 
 ```handlebars
-{{#patch name="auth" prefix="password =" insert_before="theme ="}} {{quote webdav_password}}{{/patch}}
+{{#patch name="password" prefix="password =" insert_before="theme ="}} {{quote sync_password}}{{/patch}}
 ```
 
 再创建源文件 `home/.tuckin-demo-password`，只放一个引用：
 
 ```handlebars
-{{webdav_password}}
+{{sync_password}}
 ```
 
 现在只填一次密码。在隐藏输入提示中输入 `demo-value` 这样的假值。
 
 ```text
-tuckin edit home/.tuckin-demo-client.toml --seal=auth
+tuckin edit home/.tuckin-demo-client.toml --seal=password
 tuckin diff
 tuckin apply --no-scripts home/.tuckin-demo-client.toml home/.tuckin-demo-password
 ```
 
-编辑回执指向 `tuckin.toml` 的 `data.webdav_password`：`auth` 选中补丁，再沿引用找到定义。TOML 目标获得 `password = "demo-value"`，主题保留；第二个目标获得原始值。`quote` 负责 JSON/TOML 字符串需要的引号和转义。源里的换行仍是字面内容，因此第二份源若带末尾换行，目标也会带上。两个目标都按私有文件发布，预览隐藏内容。
+编辑回执指向 `tuckin.toml` 的 `data.sync_password`：`password` 选中补丁，再沿引用找到定义。TOML 目标获得 `password = "demo-value"`，主题保留；第二个目标获得原始值。`quote` 负责 JSON/TOML 字符串需要的引号和转义。源里的换行仍是字面内容，因此第二份源若带末尾换行，目标也会带上。两个目标都按私有文件发布，预览隐藏内容。
 
-共享用户名也用相同方式，可以是普通字符串或另一个加密定义。备份仓库自己的独立加密密码使用不同的数据键。共享由显式引用建立，不按密码文本相等推断。
+共享用户名也用相同方式，可以是普通字符串或另一个加密定义。备份仓库自己的独立加密密码使用不同的数据键。共享由显式引用建立，不按密码文本相等推断。 [组合操作案例](docs/operations.zh-CN.md#composed)进一步介绍独立连接、重复字段的范围定位和应用配置完整记录。全局定义区分对象与用途，文件内名称可以保持为 `username`、`password`。
 
 ### 收回本机修改
 
@@ -206,17 +208,17 @@ tuckin diff
 tuckin apply --no-scripts home/.tuckin-demo-password
 ```
 
-Absorb 更新加密定义并保留补丁引用。另一个目标要等 apply 才改变；重复 absorb 不会用那份未修改的旧副本覆盖新值。若两个消费者分别改成不同密码，absorb 在写源之前停止。可用 `tuckin absorb home/.tuckin-demo-client.toml --seal=auth` 显式选择可信副本，再部署其他消费者。没有部署记录时，也可这样选择，或直接编辑定义：
+Absorb 更新加密定义并保留补丁引用。另一个目标要等 apply 才改变；重复 absorb 不会用那份未修改的旧副本覆盖新值。若两个消费者分别改成不同密码，absorb 在写源之前停止。可用 `tuckin absorb home/.tuckin-demo-client.toml --seal=password` 显式选择可信副本，再部署其他消费者。没有部署记录时，也可这样选择，或直接编辑定义：
 
 ```text
-tuckin edit tuckin.toml --seal=webdav_password
+tuckin edit tuckin.toml --seal=sync_password
 ```
 
 ### 换钥或恢复值
 
 `tuckin edit --rekey` 保持明文，为工作树中的全部原生密文重新加密，包括被忽略的来源和未激活数据层。正常轮换保留旧身份，先加密给新旧两个收件人，再切换新身份并仅加密给新收件人。退役旧钥前，按[两阶段轮换流程](docs/spec.zh-CN.md#rotation)完成操作。
 
-若旧身份已丢失但仍有可信部署副本，配置新收件人后运行 `tuckin absorb home/.tuckin-demo-client.toml --seal=auth --rekey`。它以当前目标为新值，不打开旧密文。`absorb --rekey` 也可恢复多份选中目标，但同一定义的输入必须一致；没有可读副本的秘密无法恢复。[规范](docs/spec.zh-CN.md#seals)定义了选择范围、空值与失败效果。
+若旧身份已丢失但仍有可信部署副本，配置新收件人后运行 `tuckin absorb home/.tuckin-demo-client.toml --seal=password --rekey`。它以当前目标为新值，不打开旧密文。`absorb --rekey` 也可恢复多份选中目标，但同一定义的输入必须一致；没有可读副本的秘密无法恢复。[规范](docs/spec.zh-CN.md#seals)定义了选择范围、空值与失败效果。
 
 <a id="scripts"></a>
 

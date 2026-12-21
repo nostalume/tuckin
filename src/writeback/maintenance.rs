@@ -76,17 +76,17 @@ pub(super) fn seal_shared(
     std::str::from_utf8(&value).map_err(|_| content::collection_error(&selector, "UTF-8 text"))?;
     if let Some(binding) = binding {
         let rendered = binding.render(&value)?;
-        if let Some(index) = index {
-            if let Some(blocks) = layout.and_then(SourceLayout::blocks) {
-                if rendered.is_empty() {
-                    return Err(content::collection_error(path, "a representable patch body"));
-                }
-                blocks[index - 1]
-                    .block
-                    .selector
-                    .prepare_body(Cow::Borrowed(&rendered))
-                    .map_err(|_| content::collection_error(path, "a representable patch body"))?;
+        if let Some(index) = index
+            && let Some(blocks) = layout.and_then(SourceLayout::blocks)
+        {
+            if rendered.is_empty() {
+                return Err(content::collection_error(path, "a representable patch body"));
             }
+            blocks[index - 1]
+                .block
+                .selector
+                .prepare_body(Cow::Borrowed(&rendered))
+                .map_err(|_| content::collection_error(path, "a representable patch body"))?;
         }
     }
     let mut updates = SharedUpdates::default();
@@ -159,17 +159,23 @@ pub(super) fn rekey(root: &Path, selectors: &[String], input: SealInput) -> Resu
         if all && !mapped && !content::starts_seal(&source) {
             continue;
         }
+        if all
+            && mapped
+            && !source
+                .windows(2)
+                .enumerate()
+                .any(|(i, pair)| pair == b"{{" && content::starts_seal(&source[i..]))
+        {
+            continue;
+        }
+        let layout = content::source_layout(&path, &source)?;
         if !all {
-            for key in content::dependencies(&path, &source)? {
+            for key in layout.dependencies() {
                 if let Some((address, Stored::Sealed(_))) = renderer.data.resolve(&key) {
                     addresses.insert(address.clone());
                 }
             }
         }
-        if !content::has_seal(&source) {
-            continue;
-        }
-        let layout = content::source_layout(&path, &source)?;
         if all && !mapped && !matches!(layout, SourceLayout::Sealed(..)) {
             continue;
         }

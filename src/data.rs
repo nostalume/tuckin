@@ -144,12 +144,11 @@ fn stored(address: &Address, value: &toml::Value) -> Result<Stored, Diag> {
         toml::Value::Array(_) => Err(array(&address.key)),
         toml::Value::Datetime(_) => Err(datetime(&address.key)),
         toml::Value::Table(table) => {
-            if table.len() == 1 {
-                if let Some(text) = table.get("seal").and_then(toml::Value::as_str) {
-                    if let Some(bytes) = crate::seal::decode_body(text.as_bytes()) {
-                        return Ok(Stored::Sealed(bytes));
-                    }
-                }
+            if table.len() == 1
+                && let Some(text) = table.get("seal").and_then(toml::Value::as_str)
+                && let Some(bytes) = crate::seal::decode_body(text.as_bytes())
+            {
+                return Ok(Stored::Sealed(bytes));
             }
             Err(shape(
                 address.label(),

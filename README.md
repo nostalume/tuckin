@@ -142,6 +142,8 @@ tuckin absorb --whole home/.tuckin-demo
 
 Tuckin saves the target around your declarations inside `{{#record}}…{{/record}}`. Existing targets still receive only the theme patch. A missing target is restored from the complete copy. Later `tuckin absorb home/.tuckin-demo` refreshes both the saved context and declared values. Apply leaves the saved copy alone.
 
+If the file contains another program's `{{ home }}` expression, leave it as written between declarations in a complete document. Inside a patch value or a regular template, use `\{{ home }}` to keep it literal.
+
 Use a located `record` instead of `patch` for a value you want to collect without imposing it on the running application. Both can use shared references or local seals. Fill every sensitive slot before complete capture; undeclared text is stored as ordinary text. See [complete recording](docs/operations.md#complete) for the workflow.
 
 <a id="seals"></a>
@@ -165,36 +167,36 @@ To edit this whole-file secret, set `EDITOR` to a trusted editor that waits for 
 
 ### One password, two consumers
 
-Keep a shared password in one definition. Add `webdav_password` to the demo repository's existing `[data]` table, or create the table as shown.
+Keep a shared password in one definition. Add `sync_password` to the demo repository's existing `[data]` table, or create the table as shown.
 
 ```toml
 [data]
-webdav_password = { seal = "" }
+sync_password = { seal = "" }
 ```
 
 Create a test target at `~/.tuckin-demo-client.toml` containing `theme = "light"`. In the repository, create `home/.tuckin-demo-client.toml` with this patch. It inserts the password above the theme if it is missing, and updates it on later runs.
 
 ```handlebars
-{{#patch name="auth" prefix="password =" insert_before="theme ="}} {{quote webdav_password}}{{/patch}}
+{{#patch name="password" prefix="password =" insert_before="theme ="}} {{quote sync_password}}{{/patch}}
 ```
 
 Create another source, `home/.tuckin-demo-password`, containing just this reference:
 
 ```handlebars
-{{webdav_password}}
+{{sync_password}}
 ```
 
 Now fill the password once. Type a fake value such as `demo-value` at the hidden prompt.
 
 ```text
-tuckin edit home/.tuckin-demo-client.toml --seal=auth
+tuckin edit home/.tuckin-demo-client.toml --seal=password
 tuckin diff
 tuckin apply --no-scripts home/.tuckin-demo-client.toml home/.tuckin-demo-password
 ```
 
-The edit receipt names `tuckin.toml` and `data.webdav_password`: `auth` selects the patch, whose reference leads to that definition. The TOML target gets `password = "demo-value"`; its theme stays. The second target gets the raw value. `quote` supplies the quotes and escapes needed for a JSON or TOML string. Source newlines remain literal, so a final newline in the second source also appears in its target. Both targets are private and their previews hide the contents.
+The edit receipt names `tuckin.toml` and `data.sync_password`: `password` selects the patch, whose reference leads to that definition. The TOML target gets `password = "demo-value"`; its theme stays. The second target gets the raw value. `quote` supplies the quotes and escapes needed for a JSON or TOML string. Source newlines remain literal, so a final newline in the second source also appears in its target. Both targets are private and their previews hide the contents.
 
-Use the same pattern for a shared username, either as a public string or as another sealed definition. Give a backup repository's independent encryption password a different data key. Sharing follows explicit references, never matching password text.
+Use the same pattern for a shared username, either as a public string or as another sealed definition. Give a backup repository's independent encryption password a different data key. Sharing follows explicit references, never matching password text. See the [combined workflow](docs/operations.md#composed) for independent connections, scoped repeated fields, and complete application records. Global definitions identify the connection and purpose; file-local names can stay `username` and `password`.
 
 ### Collect a local change
 
@@ -206,17 +208,17 @@ tuckin diff
 tuckin apply --no-scripts home/.tuckin-demo-password
 ```
 
-Absorb updates the encrypted definition and preserves the patch reference. The other target remains unchanged until apply reaches it. Repeating absorb does not collect that old copy back over the new value. If two consumers were independently changed to different passwords, absorb stops before writing sources. Choose the trusted one explicitly with `tuckin absorb home/.tuckin-demo-client.toml --seal=auth`, then apply to the other consumer. With no deployment record, use the same explicit selection or edit the definition directly:
+Absorb updates the encrypted definition and preserves the patch reference. The other target remains unchanged until apply reaches it. Repeating absorb does not collect that old copy back over the new value. If two consumers were independently changed to different passwords, absorb stops before writing sources. Choose the trusted one explicitly with `tuckin absorb home/.tuckin-demo-client.toml --seal=password`, then apply to the other consumer. With no deployment record, use the same explicit selection or edit the definition directly:
 
 ```text
-tuckin edit tuckin.toml --seal=webdav_password
+tuckin edit tuckin.toml --seal=sync_password
 ```
 
 ### Change a key or recover a value
 
 `tuckin edit --rekey` preserves plaintext and re-encrypts every native seal in the working tree, including ignored sources and inactive data layers. A normal rotation keeps the old identity, first encrypts to old and new recipients, then switches to the new identity and encrypts to new recipients only. Follow the [two-stage rotation procedure](docs/spec.md#rotation) before retiring a key.
 
-If the old identity is lost but a trusted deployed copy remains, configure the replacement recipients and use `tuckin absorb home/.tuckin-demo-client.toml --seal=auth --rekey`. This takes the current target as the new value without opening the old ciphertext. `absorb --rekey` can recover multiple selected targets when their shared values agree; it cannot recover secrets that have no readable copy. The [specification](docs/spec.md#seals) defines selection, empty values, and failure effects.
+If the old identity is lost but a trusted deployed copy remains, configure the replacement recipients and use `tuckin absorb home/.tuckin-demo-client.toml --seal=password --rekey`. This takes the current target as the new value without opening the old ciphertext. `absorb --rekey` can recover multiple selected targets when their shared values agree; it cannot recover secrets that have no readable copy. The [specification](docs/spec.md#seals) defines selection, empty values, and failure effects.
 
 <a id="scripts"></a>
 

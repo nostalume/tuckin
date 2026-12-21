@@ -120,7 +120,7 @@ enum CliCmd {
             "Combine --seal and --rekey to replace one value without opening old ciphertext.\n",
             "Seal options skip the editor.",
         ),
-        after_long_help = "Examples\n  tuckin edit\n  tuckin edit tuckin.toml --seal=webdav_password\n  tuckin edit --rekey"
+        after_long_help = "Examples\n  tuckin edit\n  tuckin edit tuckin.toml --seal=sync_password\n  tuckin edit --rekey"
     )]
     Edit {
         /// Exact source file; ordinary edit defaults to tuckin.toml, --rekey to all seals

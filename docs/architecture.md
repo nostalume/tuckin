@@ -17,6 +17,8 @@ These identities serve different roles:
 
 A shared value can feed several targets, each with its own format, locator and baseline. Conversely, generated text can depend on several definitions without becoming one writable value. Keeping dependency and invertibility distinct lets Tuckin render expressions without pretending it can reverse arbitrary computations.
 
+Restoration coverage, existing-target write scope and value sharing are independent relations. A complete record can restore the whole document while only its patch children change an existing target. Each child can resolve to a different shared definition, and each definition can feed consumers in other files. Several connections therefore need only separate data addresses and scoped locators, not a credential-group object. File-local fragment names provide explicit edit/capture selection; they are neither data addresses nor target locators. Shared value maintenance never widens a selected deployment batch or makes its files one transaction. The [combined workflow](operations.md#composed) demonstrates these relations together.
+
 ## Objects and forward flow
 
 ```mermaid
@@ -64,9 +66,11 @@ A `Binding` describes one effective key, optional fixed text, and raw or quoted 
 
 ## Recording and write scope
 
-Recording and deployment are projections of one admitted layout. A located declaration carries a role, selector, body, capture capability, writable source span and complete declaration span. `Patch` supplies write intent and capture; `Record` supplies capture only. A complete `Document` retains literal parts and references to those same declarations. Its root role decides whole-document ownership; a record root leaves existing-target ownership with active patch children.
+Recording and deployment are projections of one admitted layout. A located declaration carries a role, selector, body, capture capability, writable span, opening tag span and body span. `Patch` supplies write intent and capture; `Record` supplies capture only. A complete `Document` retains literal parts and references to those same declarations. Its root role decides whole-document ownership; a record root leaves existing-target ownership with active patch children.
 
-The source reader pairs tags once and reuses the closed expression vocabulary. It does not parse the target language. Line location returns both the value suffix and the reconstruction extent including its prefix. Complete capture consumes that extent once, retains indentation/endings as context, and reinserts the declaration. Literal encoding is reversible, including template openings and backslashes at active tag boundaries. Only root → located child → exclusive seal nesting is admitted.
+The reader derives lexical scope from its block stack. Ordinary templates and located bodies admit expressions. Between children the reader puts decoded bytes directly into `Part::Text`, skipping comments. Only references in admitted templates contribute shared dependencies. Seal bodies have their own boundaries and validation. The private editor reuses the same pairing with escaped plaintext before re-admitting the encrypted result. Capture uses the same opening rule and copies saved headers by span. No step interprets the target language.
+
+Line location returns both the value suffix and the reconstruction extent including its prefix. Complete capture consumes that extent once, retains indentation/endings as context, and reinserts the declaration. Literal encoding is reversible, including template openings and backslashes at active tag boundaries. Only root → located child → exclusive seal nesting is admitted.
 
 The planner reads target presence before choosing complete materialization or partial application. Existing partial targets evaluate only active bodies; passive ciphertext remains closed. Privacy is derived from all dependencies, including passive records, so an active public edit cannot expose their surrounding text. A record-only existing target has no publication or ACL-repair effect. Updating an active patch copies previous passive fingerprints instead of blessing newly observed values.
 

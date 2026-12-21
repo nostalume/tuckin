@@ -418,7 +418,7 @@ fn collected<'a>(
             if local {
                 return Err(content::collection_error(&entry.spell, "an existing recovery target"));
             }
-            for key in content::dependencies(&entry.spell, &source)? {
+            for key in layout.dependencies() {
                 if let Some((address, crate::data::Stored::Sealed(_))) = renderer.data.resolve(&key)
                 {
                     collection.missing.insert(address.clone());
@@ -517,7 +517,7 @@ fn collected<'a>(
                     agreed(&mut record, &file, None, &target);
                 }
             } else if rekey {
-                if private_dependencies(renderer, &entry.spell, &source)? {
+                if private_dependencies(renderer, &template) {
                     return Err(template_hole(&entry.spell));
                 }
             } else if file.matches(&state::slot(None), &target) != Some(true)
@@ -544,10 +544,10 @@ fn require_filled(
     renderer: &content::Renderer,
 ) -> Result<(), Error> {
     for slot in blocks {
-        if slot.block.seal.is_some() && slot.block.body.is_empty() {
-            return Err(
-                content::unfilled_seal(spell, slot.block.seal.unwrap(), Some(&slot.block)).into()
-            );
+        if let Some(ordinal) = slot.block.seal
+            && slot.block.body.is_empty()
+        {
+            return Err(content::unfilled_seal(spell, ordinal, Some(&slot.block)).into());
         }
         if let Some(binding) = slot.capture.binding().filter(|b| unfilled_binding(renderer, b)) {
             renderer.value(spell, &binding.key)?;
@@ -594,24 +594,14 @@ fn collect_fragments(
                 collect_binding(spell, binding, Some(&block.selector), value, file, collection)?;
             }
             output.extend_from_slice(&source[span.clone()]);
-        } else if !matches!(patch.capture, content::Capture::Local) && rekey {
-            if private_dependencies(renderer, spell, &source[span.clone()])? {
-                return Err(content::collection_error(spell, "an invertible body"));
-            }
-            output.extend_from_slice(&source[span.clone()]);
-        } else if !matches!(patch.capture, content::Capture::Local) {
-            if file.matches(&state::slot(Some(&block.selector)), value) != Some(true)
-                && renderer
-                    .render_template(
-                        spell,
-                        patch
-                            .template
-                            .as_ref()
-                            .expect("a generated fragment has an admitted template"),
-                    )?
-                    .bytes
-                    != value
-            {
+        } else if let Some(template) = &patch.template {
+            let changed = if rekey {
+                private_dependencies(renderer, template)
+            } else {
+                file.matches(&state::slot(Some(&block.selector)), value) != Some(true)
+                    && renderer.render_template(spell, template)?.bytes != value
+            };
+            if changed {
                 return Err(content::collection_error(spell, "an invertible body"));
             }
             output.extend_from_slice(&source[span.clone()]);
@@ -704,14 +694,10 @@ fn unfilled_binding(renderer: &content::Renderer, binding: &content::Binding) ->
     matches!(renderer.data.resolve(&binding.key), Some((_, crate::data::Stored::Sealed(body))) if body.is_empty())
 }
 
-fn private_dependencies(
-    renderer: &content::Renderer,
-    spell: &str,
-    source: &[u8],
-) -> Result<bool, Error> {
-    Ok(content::dependencies(spell, source)?
+fn private_dependencies(renderer: &content::Renderer, template: &handlebars::Template) -> bool {
+    content::references(template)
         .iter()
-        .any(|key| matches!(renderer.data.resolve(key), Some((_, crate::data::Stored::Sealed(_))))))
+        .any(|key| matches!(renderer.data.resolve(key), Some((_, crate::data::Stored::Sealed(_)))))
 }
 
 fn changed_seal(

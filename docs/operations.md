@@ -115,6 +115,21 @@ For existing targets, apply enforces only theme. Ordinary absorb collects both d
 
 A clean diff means there are no pending writes; it does not mean the saved record includes every application change. Use absorb to refresh it. To manage the entire document on every apply, use an argument-free root patch instead of root record. Whole-file local-edit protection still applies. Switching roots is an explicit change of write scope, not a merge policy.
 
+### Keep expressions for another program
+
+Suppose another program reads `{{ env("HOME") }}` when it starts. Save this source as `home/worker.conf` in a test repository with no existing target.
+
+```handlebars
+{{#record}}
+sources = ['{{ env("HOME") }}/projects']
+{{#patch prefix="threads = "}}4{{/patch}}
+{{/record}}
+```
+
+Run `tuckin apply --no-scripts home/worker.conf`. The new file contains the original expression and `threads = 4`. On later runs only the thread count is managed. Run `tuckin absorb home/worker.conf` to refresh the saved context. Use an argument-free `patch` root for a file you want to manage in full, even if it has no child declarations.
+
+Inside a located value or an ordinary template, write `\{{ home }}` to pass through `{{ home }}`. In context, escape only conflicting markers such as `\{{! keep me }}`. If the next program evaluates the resulting file as a template, keep credentials in a separate non-templated input. Tuckin's `quote` does not disable that later evaluation.
+
 ## Use one private value in several files
 
 Store the value once and reference it where needed. Add a definition to the existing `[data]` table in `tuckin.toml`:
@@ -161,6 +176,171 @@ tuckin apply --no-scripts home/.config/demo/client.toml home/.config/demo/token.
 ```
 
 Apply can protect a differing existing target; use the earlier comparison and choice procedure. Sharing follows references, not matching text. Give unrelated secrets different definitions even when their current values happen to be equal.
+
+<a id="composed"></a>
+
+## Keep independent connections and shared credentials together
+
+Consider two sync connections, documents and photos. Each has a client profile
+and a password file read by a local service. The service keeps both connections
+in one configuration and updates other settings itself. These are demonstration
+files; no sync application or server needs to run.
+
+Decide three things separately:
+
+| Question | Choice in this example |
+| --- | --- |
+| What must be available for restoration? | Complete client and service configurations, plus both password files. |
+| What may apply change in an existing file? | The complete client profiles and password files; only the declared usernames in the service configuration. |
+| Which positions use the same value? | Each connection's client and service use its definitions. Documents and photos have separate definitions. |
+
+Use the repository and recipients configured earlier, with fake values only.
+Create `home/.config/sync-demo` in the repository and the corresponding target
+directory `~/.config/sync-demo`. Start with this **target** at
+`~/.config/sync-demo/service.toml`:
+
+```toml
+[documents]
+username = "documents-demo"
+password-file = "documents-password.txt"
+[photos]
+username = "photos-demo"
+password-file = "photos-password.txt"
+[local]
+scan-interval = 30
+```
+
+Add four definitions to the existing `[data]` table in `tuckin.toml`:
+
+```toml
+[data]
+documents_sync_username = { seal = "" }
+documents_sync_password = { seal = "" }
+photos_sync_username = { seal = "" }
+photos_sync_password = { seal = "" }
+```
+
+Names express the connection, purpose, and field. A data key is repository-wide;
+a fragment name is local to one source. This is a naming convention, not extra
+syntax or a credential-group feature. Public usernames can be ordinary strings
+instead of seals when they do not need confidentiality.
+
+Write this **source** at `home/.config/sync-demo/documents.toml`:
+
+```handlebars
+{{#patch}}
+{{#patch name="username" prefix="username ="}} {{quote documents_sync_username}}{{/patch}}
+{{#patch name="password" prefix="password ="}} {{quote documents_sync_password}}{{/patch}}
+{{/patch}}
+```
+
+Create `home/.config/sync-demo/photos.toml` from the same source, replacing
+`documents_sync_` with `photos_sync_`. Keep its fragment names `username` and
+`password`: the file path already identifies the connection. The root patch
+owns the whole client profile, so do not use this form for a file whose other
+settings must remain application-owned.
+
+Create `home/.config/sync-demo/documents-password.txt` with:
+
+```handlebars
+{{documents_sync_password}}
+```
+
+Create `home/.config/sync-demo/photos-password.txt` with:
+
+```handlebars
+{{photos_sync_password}}
+```
+
+Keep one final LF in each password source for this example. The definition is
+the password alone; `quote` adds client syntax, and the raw file adds its own
+newline. Tuckin does not trim either representation.
+
+Write these two declarations at `home/.config/sync-demo/service.toml`:
+
+```handlebars
+{{#patch name="documents_username" prefix="username =" after_line="[documents]" before_line="[photos]"}} {{quote documents_sync_username}}{{/patch}}
+{{#patch name="photos_username" prefix="username =" after_line="[photos]" before_line="[local]"}} {{quote photos_sync_username}}{{/patch}}
+```
+
+The section lines scope the repeated `username =` prefixes. They are text
+markers, not a TOML key query. Fragment names select operations; they do not
+locate the target text. Both names must be distinguishable within this source.
+
+Fill the definitions through the client fragments:
+
+```text
+tuckin edit home/.config/sync-demo/documents.toml --seal=username
+tuckin edit home/.config/sync-demo/documents.toml --seal=password
+tuckin edit home/.config/sync-demo/photos.toml --seal=username
+tuckin edit home/.config/sync-demo/photos.toml --seal=password
+```
+
+Enter `documents-demo` and `photos-demo` at the corresponding username prompts,
+matching the existing service file. Use fake passwords at the other prompts.
+Each receipt names its actual definition, such as
+`data.documents_sync_password`. No target has changed yet.
+
+Save the service's complete context, then deploy all five sources:
+
+```text
+tuckin absorb --whole home/.config/sync-demo/service.toml
+tuckin apply --no-scripts home/.config/sync-demo
+tuckin diff home/.config/sync-demo
+```
+
+Absorb puts a root record around the service source, retaining both bindings.
+Apply creates the clients and password files and privately protects the service
+file. A second apply should write nothing; diff should exit with 0. Passwords
+are not shown in previews. If this example starts with differing client or
+password targets, use the earlier comparison procedure before replacing them.
+
+To change only the documents password:
+
+```text
+tuckin edit home/.config/sync-demo/documents.toml --seal=password
+tuckin apply --no-scripts home/.config/sync-demo/documents.toml home/.config/sync-demo/documents-password.txt
+```
+
+The edit follows the reference to `documents_sync_password`. Apply reaches
+only the selected consumers. Photos stays unchanged even if both passwords
+previously happened to be equal. To change a documents username, select
+`--seal=username`, then apply its client and the shared service configuration.
+Reload a real application's credentials separately when it requires that.
+
+If the documents client was changed directly, collect it with ordinary absorb
+when the deployment history identifies that change. To choose that copy
+explicitly, use:
+
+```text
+tuckin absorb home/.config/sync-demo/documents.toml --seal=password
+tuckin apply --no-scripts home/.config/sync-demo/documents-password.txt
+```
+
+This updates the shared definition, not a second password inside the client
+source. Two independently changed consumers with conflicting values require
+that explicit choice; there is no last-writer guess or automatic fan-out.
+
+Now change the target service's `scan-interval` from 30 to 60. Diff remains clean
+because this setting has no write intent. Apply preserves it, but the saved
+record still says 30 until you collect the file:
+
+```text
+tuckin absorb home/.config/sync-demo/service.toml
+```
+
+After collecting, a missing service file restores with 60 and the current
+credential definitions. Existing targets still receive only the two username
+patches. On another machine, restore the repository and identity, then apply
+`home/.config/sync-demo` to create all five files. Tuckin restores configuration;
+it does not establish external accounts or start the applications.
+
+If a section marker is renamed or repeated, update the locator or restore the
+intended layout. An `E-PA1` failure does not fall back to full replacement.
+Before complete capture, declare any additional sensitive fields as well;
+unrecognized secrets in literal context are not encrypted automatically.
+Preparation errors write no files, while later publication failures can leave
+completed writes. Shared definitions do not make the files one transaction.
 
 ## Collect changes from several consumers
 
